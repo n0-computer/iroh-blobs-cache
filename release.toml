@@ -1,2 +1,16 @@
-# The first release creates CHANGELOG.md, and cargo release commits only tracked files.
-pre-release-hook = ["sh", "-c", "git cliff --output CHANGELOG.md --tag {{version}} && git add CHANGELOG.md"]
+# The first release writes CHANGELOG.md, and later releases prepend to it. The
+# hook stages the file, since cargo release commits only tracked files.
+pre-release-hook = [
+    "sh",
+    "-c",
+    '''
+    set -e
+    [ "$DRY_RUN" = true ] && exit 0
+    if [ -f CHANGELOG.md ]; then
+        git cliff --prepend CHANGELOG.md --unreleased --tag v{{version}}
+    else
+        git cliff --output CHANGELOG.md --tag v{{version}}
+    fi
+    git add CHANGELOG.md
+    ''',
+]
