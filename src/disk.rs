@@ -182,13 +182,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outboard_sizes() {
+    fn blob_bytes_add_the_outboard() {
         assert_eq!(blob_bytes(0, 0), 0);
         assert_eq!(blob_bytes(BLOCK_BYTES, BLOCK_BYTES), BLOCK_BYTES);
         let above = BLOCK_BYTES + 1;
         assert_eq!(blob_bytes(above, above), BLOCK_BYTES + 65);
         assert_eq!(blob_bytes(1024 * 1024, 1024 * 1024), 1024 * 1024 + 63 * 64);
-        // A partial blob has the outboard of its whole size.
+    }
+
+    #[test]
+    fn a_partial_blob_has_the_outboard_of_its_whole_size() {
         assert_eq!(blob_bytes(0, 1024 * 1024), 63 * 64);
     }
 }

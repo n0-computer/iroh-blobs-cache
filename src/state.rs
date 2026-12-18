@@ -733,7 +733,6 @@ mod tests {
         assert!(state.try_touch(hash(1), None));
         assert!(!state.try_touch(hash(1), Some("a")));
         state.touch(hash(1), Some("a"));
-        // The fast path waits until the queued tag is in the store.
         assert!(!state.try_touch(hash(1), Some("a")));
         assert_eq!(
             drain_ops(&mut state),
@@ -742,9 +741,15 @@ mod tests {
         assert!(state.try_touch(hash(1), Some("a")));
         assert!(!state.try_touch(hash(2), None));
         assert_eq!(state.entries[&hash(1)].uses, 4);
-        // A use without a group adds no membership.
+    }
+
+    #[test]
+    fn a_use_without_a_group_adds_no_membership() {
+        let mut state = State::default();
+        state.touch(hash(1), Some("a"));
+        drain_ops(&mut state);
         state.touch(hash(1), None);
-        assert_eq!(state.entries[&hash(1)].groups.len(), 2);
+        assert_eq!(state.entries[&hash(1)].groups.len(), 1);
         assert_eq!(drain_ops(&mut state), []);
     }
 
@@ -870,7 +875,6 @@ mod tests {
             (one.last_used_ms, one.uses, one.groups[0].last_used_ms),
             (5, 3, 5)
         );
-        // Used since the start: the newer use stays.
         assert_ne!(state.entries[&hash(2)].last_used_ms, 7);
     }
 
@@ -918,7 +922,6 @@ mod tests {
         };
         // 30 bytes on probation, 15 allowed: two go first.
         assert_eq!(times(15), vec![2, 5, 1, 4, 8]);
-        // Within the allowance, least recently used first after the main segment.
         assert_eq!(times(30), vec![1, 4, 2, 5, 8]);
     }
 
@@ -967,7 +970,6 @@ mod tests {
         assert_eq!(summary, vec![("b", 2, 25), ("a", 2, 30)]);
         assert_eq!(state.group_usage("a").as_ref(), usages.get(1));
         assert_eq!(state.group_usage("c"), None);
-        // The last use of blob 2 in "a", not its later use in "b".
         let entry = state.entries.get_mut(&hash(2)).unwrap();
         let last = entry.membership(Some("a")).unwrap().last_used_ms;
         assert_eq!(
@@ -988,10 +990,14 @@ mod tests {
         assert_eq!(prefix.group_of(&prefix.tag_name(None, hash)), Ok(None));
         assert_eq!(prefix.group_of(&Tag::from("offline/x")), Err(ForeignTag));
         assert_eq!(prefix.group_of(&Tag::from("cache/100%/x")), Err(ForeignTag));
-        // A group prefix does not match a group that starts the same.
+    }
+
+    #[test]
+    fn a_group_prefix_does_not_match_a_longer_group() {
+        let prefix = Prefix::default();
         let a = prefix.group_prefix("a");
-        assert!(!prefix.tag_name(Some("ab"), hash).0.starts_with(&a));
-        assert!(!prefix.tag_name(None, hash).0.starts_with(&a));
+        assert!(!prefix.tag_name(Some("ab"), hash(1)).0.starts_with(&a));
+        assert!(!prefix.tag_name(None, hash(1)).0.starts_with(&a));
     }
 
     #[test]
@@ -1006,7 +1012,10 @@ mod tests {
         ] {
             assert_eq!(Prefix::new(invalid), None, "{invalid:?}");
         }
-        // Another cache's tags are never this cache's.
+    }
+
+    #[test]
+    fn the_tags_of_another_cache_are_foreign() {
         let other = Prefix::new("cache2/").unwrap().tag_name(Some("a"), hash(1));
         assert_eq!(Prefix::default().group_of(&other), Err(ForeignTag));
     }
