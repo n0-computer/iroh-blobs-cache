@@ -8,92 +8,157 @@
 
 **🚨 Work in progress 🚨**
 
-A size-bounded, least-recently-used cache over an [iroh-blobs] store.
+A size-bounded cache over an [iroh-blobs] store. It keeps the blobs you use
+up to a byte limit and evicts the least recently used. The store's garbage
+collection then deletes what the cache evicted.
+
+## Example
+
+The example opens a store with a cache, reads blobs of a site through the
+cache, keeps another site for good, shows what the cache holds, and shuts
+down.
 
 ```rust
-// Any store works. Turn its garbage collection on: it deletes what the
-// cache evicts.
-let mut options = Options::new(&dir);
-options.gc = Some(GcConfig { interval: Duration::from_secs(30), add_protected: None });
-let store = FsStore::load_with_opts(dir.join("blobs.db"), options).await?;
-let config = CacheConfig::new(512 * 1024 * 1024)
-    .with_store_dir(&dir)
-    .with_state_dir(&dir);
-let cache = BlobCache::new(store.clone(), config).await?;
+use std::{path::Path, time::Duration};
 
-// While fetching into the store and reading: an iroh-blobs temp tag keeps the
-// blob from garbage collection and eviction.
-let temp_tag = store.tags().temp_tag(HashAndFormat::raw(hash)).await?;
-store.remote().fetch(connection, hash).complete().await?;
-// Records the use in a group: the blob is cached from now on.
-cache.touch(hash, Some("example.org")).await?;
-drop(temp_tag);
+use bytes::Bytes;
+use iroh::endpoint::Connection;
+use iroh_blobs::{
+    Hash, HashAndFormat,
+    store::{
+        GcConfig,
+        fs::{FsStore, options::Options},
+    },
+};
+use iroh_blobs_cache::{BlobCache, CacheConfig};
+use n0_error::Result;
 
-// Never evicted, and not counted. A hash sequence tag keeps its blobs too.
-store.tags().set("offline/my-site", HashAndFormat::hash_seq(root)).await?;
+/// Opens the blob store in `dir`, with a cache of at most 512 MiB over it.
+async fn open(dir: &Path) -> Result<(FsStore, BlobCache)> {
+    // The cache never deletes data itself. To evict a blob, it deletes the
+    // blob's tag, and the store's garbage collection then deletes the blob.
+    // Without garbage collection, evicted blobs stay on disk.
+    let mut options = Options::new(dir);
+    options.gc = Some(GcConfig {
+        interval: Duration::from_secs(30),
+        add_protected: None,
+    });
+    let store = FsStore::load_with_opts(dir.join("blobs.db"), options).await?;
+
+    let config = CacheConfig::new(512 * 1024 * 1024)
+        // Watch the free space on this disk. When less than 1 GiB is left,
+        // the cache shrinks below 512 MiB.
+        .with_store_dir(dir)
+        // Save the order of use here, so that after a restart the cache
+        // still knows which blobs were used last.
+        .with_state_dir(dir);
+    let cache = BlobCache::new(store.clone(), config).await?;
+    Ok((store, cache))
+}
+
+/// Returns blob `hash` of `site`, and fetches what the store is missing.
+async fn read(
+    store: &FsStore,
+    cache: &BlobCache,
+    connection: Connection,
+    site: &str,
+    hash: Hash,
+) -> Result<Bytes> {
+    // Take a temp tag first. As long as it lives, garbage collection keeps
+    // the blob, even half fetched, and the cache does not evict it.
+    let temp_tag = store.tags().temp_tag(HashAndFormat::raw(hash)).await?;
+
+    // Fetches only the missing parts: nothing if the blob is complete.
+    store.remote().fetch(connection, hash).complete().await?;
+    let data = store.get_bytes(hash).await?;
+
+    // Keep the blob in the cache, unless it is over an eighth of the limit,
+    // which would push out too much else, or the disk is almost full. The
+    // cache tags the blob as `cache/<site>/<hash>` and marks it as just used.
+    if cache.admits(data.len() as u64) {
+        cache.touch(hash, Some(site)).await?;
+    }
+
+    // From here on, the cache entry keeps the blob, if it has one. Without
+    // one, the next garbage collection deletes the blob.
+    drop(temp_tag);
+    Ok(data)
+}
+
+/// Keeps a site for good, outside the cache.
+async fn save_offline(store: &FsStore, site: &str, root: Hash) -> Result<()> {
+    // A tag of your own keeps blobs without a limit. The cache neither counts
+    // nor evicts them, even when it has entries for them too. A hash sequence
+    // tag keeps the sequence and every blob it lists.
+    let name = format!("offline/{site}");
+    store.tags().set(name, HashAndFormat::hash_seq(root)).await?;
+    Ok(())
+}
+
+/// Lists the sites in the cache, and drops one of them.
+async fn tidy(cache: &BlobCache) -> Result<()> {
+    // Both show the state after the last eviction pass, which runs every
+    // 10 seconds or so.
+    let usage = cache.usage();
+    println!("{} of {} bytes cached", usage.cached, usage.limit);
+    for site in cache.groups() {
+        println!("{}: {} bytes, used {:?}", site.name, site.bytes, site.last_used);
+    }
+
+    // Deletes the site's cache tags now. Garbage collection deletes the
+    // blobs later. Blobs that another site also uses stay.
+    let bytes = cache.forget("example.org").await?;
+    println!("dropped {bytes} bytes");
+    Ok(())
+}
+
+/// Stops the cache and the store before the program exits.
+async fn close(store: FsStore, cache: BlobCache) -> Result<()> {
+    // Saves the order of use to the state directory. The store belongs to
+    // you, so shut it down after the cache.
+    cache.shutdown().await?;
+    store.shutdown().await?;
+    Ok(())
+}
 ```
 
-## Design
+## How it works
 
-The cache counts and evicts only what it can free. An entry of a blob that
-something else also keeps is never counted or evicted, since its eviction
-frees nothing. Garbage collection deletes everything that nothing keeps.
+- **Entries are tags.** `touch` tags a blob as `cache/<group>/<hash>`, or
+  `cache/<hash>` without a group. Evicting deletes the tag.
+- **Only what it can free counts.** A blob that another tag also keeps,
+  named or temp, is neither counted nor evicted.
+- **Readers hold temp tags.** A blob under a temp tag cannot go while you
+  fetch and read it.
+- **Eviction.** Above 95% of the limit, entries go until 85% is left. Blobs
+  used once go first, so one visit to a large site does not push out what
+  is used again. Uses less than a minute apart count as one.
+- **Admission.** `admits(size)` refuses a blob larger than an eighth of the
+  limit, and anything while less than half of `min_free_bytes` is free.
+- **Disk space.** With `store_dir`, the cache keeps 1 GiB of the disk free
+  (`min_free_bytes`). If other files take the space, it shrinks, down to
+  nothing.
+- **Small blobs.** Each entry counts at least 4 KiB. Small blobs live in the
+  store's database, and that file never shrinks.
+- **Groups.** `groups()` lists the groups, such as sites, with their size and
+  last use. `forget(group)` drops one.
+- **Several caches.** Caches can share a store with different tag prefixes,
+  such as `cache/` and `media/`. A cache deletes any tag under its prefix
+  that it did not set.
+- **Restarts.** With `state_dir`, the order of use is saved every 5 minutes
+  and on `shutdown`.
+- **Stats.** `stats()` counts evictions, refetches of recently evicted blobs,
+  and the hits and misses that readers report.
 
-- An entry is a blob that was touched. It has a raw tag in the store per
-  group: `<prefix><group>/<hash>`, or `<prefix><hash>` without a group. The
-  prefix is `cache/` by default. `%` and `/` in group names are escaped. The
-  tags keep the entry from garbage collection, and decide what is in the
-  cache. On start and every 5 minutes, the entries are compared with the
-  tags.
-- Every other named tag keeps its content, and so does every temp tag, of
-  any scope. A hash sequence keeps its children too. An eviction pass lists
-  both kinds of tag once.
-- Caches can share a store with different prefixes, such as `cache/` and
-  `media/`. Each counts the other's tags as named tags. A prefix is a name
-  and a `/`, so no prefix is the start of another. The cache owns every tag
-  under its prefix, and deletes the ones it did not set.
-- Tag changes are queued with the change to the entries, under one lock and
-  without an await. Each is applied after the older changes to its tag, and
-  a new tag goes before the rest, so that a read does not wait for the
-  removals of an eviction. A dropped future leaves them queued for the next
-  pass.
-- Above 95% of the limit, entries go until the cached bytes are at 85%.
-  Entries used once go first while they take more than 10% of the limit
-  (`probation_share`), as in SLRU and S3-FIFO. Then the least recently used
-  go. One visit to a large site thus does not push out what is used again.
-  A use counts only a minute (`use_gap`) after the last one, so that the
-  range requests of one read count once.
-- Readers keep a blob with a temp tag while they fetch and read it. A
-  download fetched under one and never touched is not counted, and goes
-  with the next garbage collection after the temp tag. `admits(size)` tells
-  a reader not to touch a blob larger than an eighth of the limit
-  (`max_entry_share`, as in Chromium), or anything while less than half of
-  `min_free_bytes` is free on disk (as `bstop` in cachefilesd). iroh-blobs
-  garbage collection lists the temp tags before the named tags. A temp tag
-  taken between the two lists, of a blob whose membership tag is already
-  gone, does not keep it. The fix belongs in iroh-blobs.
-- The cached bytes are what the store reports for the entries: the bytes
-  present, and the outboard. Each entry counts at least 4 KiB
-  (`min_entry_bytes`): small blobs live in `blobs.db` with their tags, at
-  about 3 KiB each, and that file never shrinks. Tagged content, including
-  the children of hash sequence tags, is measured too, and not counted.
-  With `store_dir`, `blobs.db` counts as overhead, and the limit keeps
-  `min_free_bytes` of the disk free. If other files leave less than that
-  free, the limit falls to what the cache holds. Each pass after a garbage
-  collection then evicts down to 85% of it, so the cache can empty, as in
-  cachefilesd. The first such pass logs a warning.
+## Known limitations
+
 - iroh-blobs cannot run garbage collection on demand
   ([#235](https://github.com/n0-computer/iroh-blobs/issues/235)). Evicted
-  bytes count as reclaiming until the store no longer has them. A warning
-  comes if they stay for 10 minutes: then garbage collection is off.
-- With `state_dir`, the last use and use count of each entry are saved to
-  `<name>-state`, such as `cache-state`, every `save_interval` and on
-  `shutdown`. An entry without a saved use, most likely added after the
-  last save, gets the time of that save (or of the start, without a file)
-  as its last use, on probation.
-- `stats()` counts hits, misses, evictions, refetches of the last 4096
-  evicted blobs, and eviction passes by cause: the limit, or low free disk
-  space. Readers report hits and misses.
+  bytes count as reclaiming until the next collection deletes them. If they
+  stay for 10 minutes, the cache warns that garbage collection may be off.
+- iroh-blobs garbage collection lists the temp tags before the named tags. A
+  temp tag taken in between, for a blob whose cache tag is already gone, does
+  not keep it. The fix belongs in iroh-blobs.
 
 ## License
 
