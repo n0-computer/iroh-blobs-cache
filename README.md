@@ -8,8 +8,11 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square)](LICENSE-APACHE)
 [![CI](https://img.shields.io/github/actions/workflow/status/n0-computer/iroh-blobs-cache/ci.yaml?branch=main&style=flat-square&label=CI)](https://github.com/n0-computer/iroh-blobs-cache/actions/workflows/ci.yaml)
 
+
+**Work in progress**
+
 A size-bounded, least-recently-used cache over an
-[iroh-blobs](https://github.com/n0-computer/iroh-blobs) store.
+[iroh-blobs] store.
 
 ```rust
 // Any store works. Turn its garbage collection on: it deletes what the
@@ -110,3 +113,5 @@ This project follows the [iroh contributing guidelines](https://github.com/n0-co
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in this project by you, as defined in the Apache-2.0 license, shall
 be dual licensed as above, without any additional terms or conditions.
+
+[iroh-blobs]: https://github.com/n0-computer/iroh-blobs
