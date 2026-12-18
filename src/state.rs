@@ -14,7 +14,7 @@ use iroh_blobs::{Hash, HashAndFormat, api::Tag};
 use crate::usage::{GroupUsage, Stats, Usage};
 
 /// Number of evicted hashes kept to count refetches, 128 KiB.
-const EVICTED_RING: usize = 4096;
+const EVICTED_RING_LEN: usize = 4096;
 
 /// A change to the membership tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,9 @@ impl Prefix {
     pub(crate) fn new(prefix: &str) -> Option<Self> {
         let name = prefix.strip_suffix('/')?;
         let is_name = !name.is_empty()
-            && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
         is_name.then(|| Self(prefix.to_owned()))
     }
 
@@ -158,7 +160,7 @@ pub(crate) struct Entry {
     /// The groups of the entry, one per membership tag. Never empty.
     pub(crate) groups: Vec<Membership>,
     /// Whether the last pass found the blob missing from the store.
-    pub(crate) missing: bool,
+    pub(crate) is_missing: bool,
 }
 
 impl Entry {
@@ -180,7 +182,7 @@ impl Entry {
                     has_tag,
                 })
                 .collect(),
-            missing: false,
+            is_missing: false,
         }
     }
 
@@ -206,15 +208,15 @@ impl Entry {
 
 /// What the store's named tags keep, as a pass last measured it.
 #[derive(Debug, Default)]
-pub(crate) struct Tagged {
+pub(crate) struct TaggedContent {
     /// The content the tags name.
     pub(crate) roots: HashSet<HashAndFormat>,
     /// Every tagged blob, roots and children.
     pub(crate) hashes: HashMap<Hash, TaggedBlob>,
     /// Whether every tagged blob was complete, so that the set cannot grow.
-    pub(crate) complete: bool,
+    pub(crate) is_complete: bool,
     /// Whether the tags were measured at all.
-    pub(crate) measured: bool,
+    pub(crate) is_measured: bool,
 }
 
 /// A blob a named tag keeps, as a pass last measured it.
@@ -239,32 +241,32 @@ impl Reclaim {
     }
 }
 
-/// The hashes of the last [`EVICTED_RING`] evicted blobs, the ghost queue of S3-FIFO.
+/// The hashes of the last [`EVICTED_RING_LEN`] evicted blobs, the ghost queue of S3-FIFO.
 #[derive(Debug, Default)]
-struct Evicted {
+struct EvictedRing {
     /// Evictions in order, each with its sequence number.
     order: VecDeque<(u64, Hash)>,
     /// The sequence number of the last eviction of each hash not used since.
-    last: HashMap<Hash, u64>,
-    next: u64,
+    last_seqs: HashMap<Hash, u64>,
+    next_seq: u64,
 }
 
-impl Evicted {
+impl EvictedRing {
     fn push(&mut self, hash: Hash) {
-        if self.order.len() == EVICTED_RING
+        if self.order.len() == EVICTED_RING_LEN
             && let Some((seq, old)) = self.order.pop_front()
-            && self.last.get(&old) == Some(&seq)
+            && self.last_seqs.get(&old) == Some(&seq)
         {
-            self.last.remove(&old);
+            self.last_seqs.remove(&old);
         }
-        self.order.push_back((self.next, hash));
-        self.last.insert(hash, self.next);
-        self.next += 1;
+        self.order.push_back((self.next_seq, hash));
+        self.last_seqs.insert(hash, self.next_seq);
+        self.next_seq += 1;
     }
 
     /// Removes `hash`, and returns whether it was there.
     fn take(&mut self, hash: &Hash) -> bool {
-        self.last.remove(hash).is_some()
+        self.last_seqs.remove(hash).is_some()
     }
 }
 
@@ -314,7 +316,7 @@ impl Candidates {
 }
 
 /// The membership tags in the store, by blob.
-pub(crate) type Observed = HashMap<Hash, Vec<Option<String>>>;
+pub(crate) type MembershipTags = HashMap<Hash, Vec<Option<String>>>;
 
 /// The state of a cache, behind one lock.
 #[derive(Debug, Default)]
@@ -323,8 +325,8 @@ pub(crate) struct State {
     pub(crate) entries: HashMap<Hash, Entry>,
     /// Every blob that temp tags kept at the last pass, roots and children.
     pub(crate) temp_tagged: HashSet<Hash>,
-    pub(crate) tagged: Tagged,
-    pub(crate) reclaiming: HashMap<Hash, Reclaim>,
+    pub(crate) tagged: TaggedContent,
+    pub(crate) reclaims: HashMap<Hash, Reclaim>,
     /// Membership tag changes not applied to the store yet, oldest first.
     ops: VecDeque<TagOp>,
     /// Number of tag changes the store applied.
@@ -336,7 +338,7 @@ pub(crate) struct State {
     /// The state after the last pass, kept up to date by removals.
     pub(crate) usage: Usage,
     pub(crate) stats: Stats,
-    evicted: Evicted,
+    evicted: EvictedRing,
 }
 
 impl State {
@@ -352,17 +354,22 @@ impl State {
     ///
     /// A touch returns only once its tag is in the store, so an entry whose
     /// tag is still queued takes the slow path.
-    pub(crate) fn touch_existing(&mut self, hash: Hash, group: Option<&str>) -> bool {
-        let known = (self.entries.get(&hash)).is_some_and(|entry| entry.is_tagged(group));
-        if known {
+    pub(crate) fn try_touch(&mut self, hash: Hash, group: Option<&str>) -> bool {
+        let is_known = self
+            .entries
+            .get(&hash)
+            .is_some_and(|entry| entry.is_tagged(group));
+        if is_known {
             self.touch(hash, group);
         }
-        known
+        is_known
     }
 
     /// Returns whether the entry of `hash` waits for a queued tag to keep it for `group`.
     pub(crate) fn is_pending(&self, hash: Hash, group: Option<&str>) -> bool {
-        (self.entries.get(&hash)).is_some_and(|entry| !entry.is_tagged(group))
+        self.entries
+            .get(&hash)
+            .is_some_and(|entry| !entry.is_tagged(group))
     }
 
     /// Records a use of `hash` in `group`, adding an entry or a membership.
@@ -435,7 +442,7 @@ impl State {
         if !self.is_protected(&hash) {
             self.usage.cached = self.usage.cached.saturating_sub(entry.bytes);
             self.usage.reclaiming += entry.bytes;
-            self.reclaiming.insert(hash, Reclaim::new(entry.bytes));
+            self.reclaims.insert(hash, Reclaim::new(entry.bytes));
         }
         Some(entry)
     }
@@ -461,7 +468,7 @@ impl State {
 
     /// Stops counting `hash` as reclaiming.
     pub(crate) fn cancel_reclaim(&mut self, hash: &Hash) {
-        if let Some(reclaim) = self.reclaiming.remove(hash) {
+        if let Some(reclaim) = self.reclaims.remove(hash) {
             self.usage.reclaiming = self.usage.reclaiming.saturating_sub(reclaim.bytes);
         }
     }
@@ -526,26 +533,26 @@ impl State {
     ///
     /// Returns the bytes the removed entries counted as cached.
     pub(crate) fn forget(&mut self, name: &str) -> u64 {
-        let mut found = false;
+        let mut did_find = false;
         let mut emptied = Vec::new();
         for (hash, entry) in &mut self.entries {
             let before = entry.groups.len();
             entry.groups.retain(|m| m.group.as_deref() != Some(name));
-            found |= entry.groups.len() != before;
+            did_find |= entry.groups.len() != before;
             if entry.groups.is_empty() {
                 emptied.push(*hash);
             }
         }
-        if !found {
+        if !did_find {
             return 0;
         }
         self.ops
             .push_back(TagOp::DeletePrefix(self.prefix.group_prefix(name)));
         let mut bytes = 0;
         for hash in emptied {
-            let protected = self.is_protected(&hash);
+            let is_protected = self.is_protected(&hash);
             if let Some(entry) = self.drop_entry(hash)
-                && !protected
+                && !is_protected
             {
                 bytes += entry.bytes;
             }
@@ -562,22 +569,22 @@ impl State {
             self.drop_entry(hash);
         }
         // Hashes of evicted content are a browsing history too.
-        self.evicted = Evicted::default();
+        self.evicted = EvictedRing::default();
         self.usage.cached = 0;
     }
 
     /// Returns the memberships the entries or `observed` have, but not both.
-    pub(crate) fn differences(&self, observed: &Observed) -> Vec<(Hash, Option<String>)> {
+    pub(crate) fn differences(&self, listed: &MembershipTags) -> Vec<(Hash, Option<String>)> {
         let mut differences = Vec::new();
         for (hash, entry) in &self.entries {
-            let listed = observed.get(hash);
+            let listed_groups = listed.get(hash);
             for membership in &entry.groups {
-                if !listed.is_some_and(|groups| groups.contains(&membership.group)) {
+                if !listed_groups.is_some_and(|groups| groups.contains(&membership.group)) {
                     differences.push((*hash, membership.group.clone()));
                 }
             }
         }
-        for (hash, groups) in observed {
+        for (hash, groups) in listed {
             let entry = self.entries.get(hash);
             for group in groups {
                 if !entry.is_some_and(|entry| entry.has(group.as_deref())) {
@@ -594,14 +601,14 @@ impl State {
     /// first. Memberships without a tag go, and so do entries left without
     /// one. Call it only while no tag change is queued or running. Returns
     /// the number of entries added and removed.
-    pub(crate) fn reconcile(&mut self, observed: Observed) -> (usize, usize) {
-        let mut tagged: HashMap<Hash, HashSet<Option<String>>> = HashMap::new();
-        for (hash, groups) in observed {
-            tagged.entry(hash).or_default().extend(groups);
+    pub(crate) fn reconcile(&mut self, listed: MembershipTags) -> (usize, usize) {
+        let mut listed_groups: HashMap<Hash, HashSet<Option<String>>> = HashMap::new();
+        for (hash, groups) in listed {
+            listed_groups.entry(hash).or_default().extend(groups);
         }
         let mut emptied = Vec::new();
         for (hash, entry) in &mut self.entries {
-            let groups = tagged.remove(hash).unwrap_or_default();
+            let groups = listed_groups.remove(hash).unwrap_or_default();
             entry.groups.retain(|m| groups.contains(&m.group));
             for group in groups {
                 if !entry.has(group.as_deref()) {
@@ -621,8 +628,8 @@ impl State {
         for hash in emptied {
             self.drop_entry(hash);
         }
-        let added = tagged.len();
-        for (hash, groups) in tagged {
+        let added = listed_groups.len();
+        for (hash, groups) in listed_groups {
             self.entries.insert(hash, Entry::new(0, groups, true));
             self.usage.entries += 1;
         }
@@ -666,7 +673,7 @@ impl State {
     }
 
     /// Removes the oldest queued tag change, once it is applied.
-    pub(crate) fn op_done(&mut self) {
+    pub(crate) fn finish_op(&mut self) {
         self.applied += 1;
         let Some(TagOp::Set(name, hash)) = self.ops.pop_front() else {
             return;
@@ -715,7 +722,7 @@ mod tests {
     fn drain_ops(state: &mut State) -> Vec<TagOp> {
         std::iter::from_fn(|| {
             let op = state.next_op()?;
-            state.op_done();
+            state.finish_op();
             Some(op)
         })
         .collect()
@@ -743,17 +750,17 @@ mod tests {
             drain_ops(&mut state),
             vec![TagOp::Set(tag_name(None, hash(1)), hash(1))]
         );
-        assert!(state.touch_existing(hash(1), None));
-        assert!(!state.touch_existing(hash(1), Some("a")));
+        assert!(state.try_touch(hash(1), None));
+        assert!(!state.try_touch(hash(1), Some("a")));
         state.touch(hash(1), Some("a"));
         // The fast path waits until the queued tag is in the store.
-        assert!(!state.touch_existing(hash(1), Some("a")));
+        assert!(!state.try_touch(hash(1), Some("a")));
         assert_eq!(
             drain_ops(&mut state),
             vec![TagOp::Set(tag_name(Some("a"), hash(1)), hash(1))]
         );
-        assert!(state.touch_existing(hash(1), Some("a")));
-        assert!(!state.touch_existing(hash(2), None));
+        assert!(state.try_touch(hash(1), Some("a")));
+        assert!(!state.try_touch(hash(2), None));
         assert_eq!(state.entries[&hash(1)].uses, 4);
         // A use without a group adds no membership.
         state.touch(hash(1), None);
@@ -769,9 +776,9 @@ mod tests {
         drain_ops(&mut state);
         state.remove(hash(2));
         state.touch(hash(3), None);
-        assert!(state.touch_existing(hash(1), Some("a")));
-        assert!(state.touch_existing(hash(1), None));
-        assert!(!state.touch_existing(hash(3), None));
+        assert!(state.try_touch(hash(1), Some("a")));
+        assert!(state.try_touch(hash(1), None));
+        assert!(!state.try_touch(hash(3), None));
         assert!(state.is_pending(hash(3), None));
     }
 
@@ -799,7 +806,7 @@ mod tests {
         state.touch(hash(1), Some("a"));
         state.forget("a");
         state.touch(hash(1), Some("a"));
-        state.op_done();
+        state.finish_op();
         assert!(state.is_pending(hash(1), Some("a")));
         assert_eq!(drain_ops(&mut state).len(), 2);
         assert!(!state.is_pending(hash(1), Some("a")));
@@ -843,10 +850,10 @@ mod tests {
         assert_eq!((state.usage.reclaiming, state.usage.cached), (100, 0));
         state.touch(hash(1), None);
         assert_eq!(state.usage.reclaiming, 0);
-        assert!(state.reclaiming.is_empty());
+        assert!(state.reclaims.is_empty());
         state.temp_tagged.insert(hash(1));
         state.remove(hash(1));
-        assert!(state.reclaiming.is_empty());
+        assert!(state.reclaims.is_empty());
     }
 
     #[test]
@@ -855,11 +862,11 @@ mod tests {
         state.touch(hash(1), Some("a"));
         state.touch(hash(1), Some("b"));
         state.touch(hash(2), None);
-        let observed = Observed::from([
+        let listed = MembershipTags::from([
             (hash(1), vec![Some("a".into()), Some("c".into())]),
             (hash(3), vec![None]),
         ]);
-        let mut differences = state.differences(&observed);
+        let mut differences = state.differences(&listed);
         differences.sort();
         let mut expected = vec![
             (hash(1), Some("b".into())),
@@ -874,8 +881,9 @@ mod tests {
     #[test]
     fn saved_uses_apply_to_entries_not_used_since() {
         let mut state = State::default();
-        let observed = Observed::from([(hash(1), vec![Some("a".into())]), (hash(2), vec![None])]);
-        state.reconcile(observed);
+        let listed =
+            MembershipTags::from([(hash(1), vec![Some("a".into())]), (hash(2), vec![None])]);
+        state.reconcile(listed);
         state.touch(hash(2), None);
         state.seed_uses(&HashMap::from([(hash(1), (5, 3)), (hash(2), (7, 9))]), 1);
         let one = &state.entries[&hash(1)];
@@ -890,7 +898,7 @@ mod tests {
     #[test]
     fn entries_without_a_saved_use_get_the_time_of_the_save() {
         let mut state = State::default();
-        state.reconcile(Observed::from([(hash(1), vec![None])]));
+        state.reconcile(MembershipTags::from([(hash(1), vec![None])]));
         state.seed_uses(&HashMap::new(), 9);
         let entry = &state.entries[&hash(1)];
         assert_eq!((entry.last_used_ms, entry.uses), (9, 1));
@@ -899,7 +907,7 @@ mod tests {
     #[test]
     fn a_saved_use_after_now_counts_as_now() {
         let mut state = State::default();
-        state.reconcile(Observed::from([
+        state.reconcile(MembershipTags::from([
             (hash(1), vec![None]),
             (hash(2), vec![None]),
         ]));
@@ -937,26 +945,26 @@ mod tests {
 
     #[test]
     fn the_evicted_ring_forgets_the_oldest() {
-        let mut evicted = Evicted::default();
+        let mut evicted = EvictedRing::default();
         let first = Hash::new(b"first");
         evicted.push(first);
-        for index in 0..EVICTED_RING {
+        for index in 0..EVICTED_RING_LEN {
             evicted.push(Hash::new(index.to_le_bytes()));
         }
         assert!(!evicted.take(&first));
         assert!(evicted.take(&Hash::new(0usize.to_le_bytes())));
-        assert_eq!(evicted.last.len(), EVICTED_RING - 1);
+        assert_eq!(evicted.last_seqs.len(), EVICTED_RING_LEN - 1);
     }
 
     #[test]
     fn an_eviction_again_is_counted_again() {
-        let mut evicted = Evicted::default();
+        let mut evicted = EvictedRing::default();
         let again = Hash::new(b"again");
         evicted.push(again);
         assert!(evicted.take(&again));
         evicted.push(again);
         // The first push leaves the ring, and must not remove the second.
-        for index in 0..EVICTED_RING - 1 {
+        for index in 0..EVICTED_RING_LEN - 1 {
             evicted.push(Hash::new(index.to_le_bytes()));
         }
         assert!(evicted.take(&again));

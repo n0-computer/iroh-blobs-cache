@@ -23,7 +23,9 @@ use crate::{
     config::CacheConfig,
     disk::{self, Disk, Snapshot},
     error::CacheError,
-    state::{self, ForeignTag, Observed, Prefix, Reclaim, State, TagOp, Tagged, TaggedBlob},
+    state::{
+        self, ForeignTag, MembershipTags, Prefix, Reclaim, State, TagOp, TaggedBlob, TaggedContent,
+    },
     usage::{GroupUsage, Stats, Usage},
 };
 
@@ -75,20 +77,20 @@ struct Inner {
     /// a tag and its membership change together.
     tag_writes: tokio::sync::Mutex<()>,
     /// When the entries were last compared with the membership tags.
-    reconciled: Mutex<Instant>,
+    last_reconcile: Mutex<Instant>,
     /// How long the last pass took, in milliseconds.
     pass_ms: AtomicU64,
     /// Whether the last pass could not read the free disk space.
-    free_unknown: AtomicBool,
+    is_free_unknown: AtomicBool,
     /// Whether the last pass found less than half of the minimum free on disk.
-    disk_low: AtomicBool,
+    is_disk_low: AtomicBool,
     /// Whether a pass evicted for free disk space since the limit was last at the maximum.
     did_evict_for_disk: AtomicBool,
     /// Whether the last pass found blobs the store cannot report.
     did_measure_fail: AtomicBool,
     /// Whether evicted blobs stayed in the store for long at the last pass.
-    reclaim_stalled: AtomicBool,
-    shut_down: AtomicBool,
+    is_reclaim_stalled: AtomicBool,
+    is_shut_down: AtomicBool,
 }
 
 impl BlobCache {
@@ -122,14 +124,14 @@ impl BlobCache {
             wake: Notify::new(),
             passes: tokio::sync::Mutex::new(()),
             tag_writes: tokio::sync::Mutex::new(()),
-            reconciled: Mutex::new(Instant::now()),
+            last_reconcile: Mutex::new(Instant::now()),
             pass_ms: AtomicU64::new(0),
-            free_unknown: AtomicBool::new(false),
-            disk_low: AtomicBool::new(false),
+            is_free_unknown: AtomicBool::new(false),
+            is_disk_low: AtomicBool::new(false),
             did_evict_for_disk: AtomicBool::new(false),
             did_measure_fail: AtomicBool::new(false),
-            reclaim_stalled: AtomicBool::new(false),
-            shut_down: AtomicBool::new(false),
+            is_reclaim_stalled: AtomicBool::new(false),
+            is_shut_down: AtomicBool::new(false),
         });
         let (entries, _) = inner.reconcile().await?;
         let (uses, saved_at) = match inner.snapshot.clone() {
@@ -165,7 +167,7 @@ impl BlobCache {
     /// Returns [`CacheError::Store`] if a new tag cannot be set. The use
     /// is recorded, and the next pass sets the tag.
     pub async fn touch(&self, hash: Hash, group: Option<&str>) -> Result<(), CacheError> {
-        if self.inner.lock().touch_existing(hash, group) {
+        if self.inner.lock().try_touch(hash, group) {
             return Ok(());
         }
         let _writes = self.inner.tag_writes.lock().await;
@@ -211,7 +213,7 @@ impl BlobCache {
             let _writes = self.inner.tag_writes.lock().await;
             let bytes = self.inner.lock().forget(group);
             info!(group, bytes, "forgot a group of the blob cache");
-            self.inner.flush_locked().await?;
+            self.inner.apply_all().await?;
             bytes
         };
         self.inner.save().await?;
@@ -231,7 +233,7 @@ impl BlobCache {
             let _writes = self.inner.tag_writes.lock().await;
             info!("clearing the blob cache");
             self.inner.lock().clear();
-            self.inner.flush_locked().await?;
+            self.inner.apply_all().await?;
         }
         self.inner.save().await
     }
@@ -246,8 +248,8 @@ impl BlobCache {
     /// with the next garbage collection.
     #[must_use]
     pub fn admits(&self, size: u64) -> bool {
-        size <= share(self.max_bytes(), self.inner.config.max_entry_share)
-            && !self.inner.disk_low.load(Ordering::Relaxed)
+        size <= scale(self.max_bytes(), self.inner.config.max_entry_share)
+            && !self.inner.is_disk_low.load(Ordering::Relaxed)
     }
 
     /// Returns the upper bound for cached content.
@@ -317,7 +319,7 @@ impl BlobCache {
     /// Returns [`CacheError::Store`] if queued tag changes cannot be
     /// applied, and [`CacheError::State`] if the order cannot be saved.
     pub async fn shutdown(&self) -> Result<(), CacheError> {
-        if self.inner.shut_down.swap(true, Ordering::AcqRel) {
+        if self.inner.is_shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         info!("shutting down the blob cache");
@@ -338,33 +340,34 @@ impl Inner {
         let _pass = self.passes.lock().await;
         let started = Instant::now();
         self.flush().await?;
-        if self.reconciled.lock().expect("poisoned").elapsed() >= RECONCILE_INTERVAL {
+        if self.last_reconcile.lock().expect("poisoned").elapsed() >= RECONCILE_INTERVAL {
             let (added, removed) = self.reconcile().await?;
             if added + removed > 0 {
                 info!(added, removed, "entries changed to match the cache tags");
             }
         }
-        let temp_tagged = self.temp_tagged().await?;
+        let temp_roots = self.list_temp_tags().await?;
+        let (temp_tagged, _) = self.reach(&temp_roots).await;
         self.lock().temp_tagged = temp_tagged;
         let roots: HashSet<_> = self
-            .other_tags()
+            .list_other_tags()
             .await?
             .into_iter()
-            .map(|(_, c)| c)
+            .map(|(_, content)| content)
             .collect();
         // Incomplete tagged content grows as it is fetched, and may name
         // more blobs by then. Their entries must not be evicted as cache.
-        let tags_due = {
+        let is_tagged_stale = {
             let tagged = &self.lock().tagged;
-            !tagged.measured || !tagged.complete || tagged.roots != roots
+            !tagged.is_measured || !tagged.is_complete || tagged.roots != roots
         };
-        let mut failed = if tags_due {
+        let mut failed = if is_tagged_stale {
             self.measure_tags(roots).await
         } else {
             0
         };
         failed += self.measure_entries().await;
-        failed += self.measure_reclaiming().await;
+        failed += self.measure_reclaims().await;
         if failed == 0 {
             self.did_measure_fail.store(false, Ordering::Relaxed);
         } else if !self.did_measure_fail.swap(true, Ordering::Relaxed) {
@@ -399,7 +402,7 @@ impl Inner {
     }
 
     /// Applies the queued tag changes. Hold `tag_writes` to call it.
-    async fn flush_locked(&self) -> Result<(), CacheError> {
+    async fn apply_all(&self) -> Result<(), CacheError> {
         while self.apply_next().await? {}
         Ok(())
     }
@@ -419,7 +422,7 @@ impl Inner {
             TagOp::DeletePrefix(prefix) => tags.delete_prefix(prefix).await.map(drop),
         }
         .map_err(CacheError::store)?;
-        self.lock().op_done();
+        self.lock().finish_op();
         Ok(true)
     }
 
@@ -431,12 +434,12 @@ impl Inner {
         let tags = self.store.tags();
         let prefix = self.prefix.as_str();
         let mut list = tags.list_prefix(prefix).await.map_err(CacheError::store)?;
-        let mut observed = Observed::new();
+        let mut listed = MembershipTags::new();
         let mut foreign = Vec::new();
         while let Some(tag) = list.next().await {
             let tag = tag.map_err(CacheError::store)?;
             match self.prefix.group_of(&tag.name) {
-                Ok(group) => observed.entry(tag.hash).or_default().push(group),
+                Ok(group) => listed.entry(tag.hash).or_default().push(group),
                 Err(ForeignTag) => foreign.push(tag.name),
             }
         }
@@ -449,7 +452,7 @@ impl Inner {
             tags.delete(name).await.map_err(CacheError::store)?;
         }
         let _writes = self.tag_writes.lock().await;
-        self.flush_locked().await?;
+        self.apply_all().await?;
         // A change applied during the listing can be missing from it, so the
         // store decides each membership the two disagree on.
         let differences = {
@@ -457,21 +460,21 @@ impl Inner {
             if state.applied == applied {
                 Vec::new()
             } else {
-                state.differences(&observed)
+                state.differences(&listed)
             }
         };
         for (hash, group) in differences {
             let name = self.prefix.tag_name(group.as_deref(), hash);
             let is_set = tags.get(name).await.map_err(CacheError::store)?.is_some();
-            let groups = observed.entry(hash).or_default();
+            let groups = listed.entry(hash).or_default();
             groups.retain(|listed| *listed != group);
             if is_set {
                 groups.push(group);
             }
         }
-        observed.retain(|_, groups| !groups.is_empty());
-        let counts = self.lock().reconcile(observed);
-        *self.reconciled.lock().expect("poisoned") = Instant::now();
+        listed.retain(|_, groups| !groups.is_empty());
+        let counts = self.lock().reconcile(listed);
+        *self.last_reconcile.lock().expect("poisoned") = Instant::now();
         Ok(counts)
     }
 
@@ -479,7 +482,7 @@ impl Inner {
     ///
     /// The two ranges around the membership tags are listed, so that a pass
     /// does not stream every membership tag only to skip it.
-    async fn other_tags(&self) -> Result<Vec<(Tag, HashAndFormat)>, CacheError> {
+    async fn list_other_tags(&self) -> Result<Vec<(Tag, HashAndFormat)>, CacheError> {
         let tags = self.store.tags();
         let mut list = Vec::new();
         for range in [
@@ -526,28 +529,28 @@ impl Inner {
     /// that its children are not known.
     async fn reach(&self, roots: &HashSet<HashAndFormat>) -> (HashSet<Hash>, bool) {
         let mut blobs = HashSet::new();
-        let mut complete = true;
+        let mut is_complete = true;
         for root in roots {
             blobs.insert(root.hash);
             if root.format == BlobFormat::HashSeq {
                 match self.store.get_bytes(root.hash).await {
                     Ok(bytes) => blobs.extend(HashSeq::new(bytes).into_iter().flatten()),
-                    Err(_) => complete = false,
+                    Err(_) => is_complete = false,
                 }
             }
         }
-        (blobs, complete)
+        (blobs, is_complete)
     }
 
-    /// Returns the blobs that the store's temp tags keep, of every scope.
-    async fn temp_tagged(&self) -> Result<HashSet<Hash>, CacheError> {
+    /// Returns the content of the store's temp tags, of every scope.
+    async fn list_temp_tags(&self) -> Result<HashSet<HashAndFormat>, CacheError> {
         let tags = self.store.tags();
         let mut list = tags.list_temp_tags().await.map_err(CacheError::store)?;
         let mut roots = HashSet::new();
         while let Some(root) = list.next().await {
             roots.insert(root.map_err(CacheError::store)?);
         }
-        Ok(self.reach(&roots).await.0)
+        Ok(roots)
     }
 
     /// Measures what the tags keep, and counts what they no longer keep as reclaiming.
@@ -556,7 +559,7 @@ impl Inner {
     /// Returns the number of blobs the store could not report. They count as
     /// incomplete.
     async fn measure_tags(&self, roots: HashSet<HashAndFormat>) -> usize {
-        let (blobs, mut complete) = self.reach(&roots).await;
+        let (blobs, mut is_complete) = self.reach(&roots).await;
         let known: HashMap<Hash, TaggedBlob> = self.lock().tagged.hashes.clone();
         let mut hashes = HashMap::with_capacity(blobs.len());
         let mut failed = 0;
@@ -570,28 +573,32 @@ impl Inner {
                 failed += 1;
                 None
             });
-            let is_complete = matches!(measured, Some((_, Some(_))));
-            complete &= is_complete;
+            let is_blob_complete = matches!(measured, Some((_, Some(_))));
+            is_complete &= is_blob_complete;
             let bytes = measured.map_or(0, |(bytes, _)| bytes);
-            hashes.insert(hash, TaggedBlob { bytes, is_complete });
+            let blob = TaggedBlob {
+                bytes,
+                is_complete: is_blob_complete,
+            };
+            hashes.insert(hash, blob);
         }
         debug!(
             tags = roots.len(),
             blobs = hashes.len(),
-            complete,
+            complete = is_complete,
             "measured the tags"
         );
-        let tagged = Tagged {
+        let tagged = TaggedContent {
             roots,
             hashes,
-            complete,
-            measured: true,
+            is_complete,
+            is_measured: true,
         };
         let mut state = self.lock();
         let old = std::mem::replace(&mut state.tagged, tagged);
         for (hash, blob) in old.hashes {
             if !state.is_protected(&hash) && !state.entries.contains_key(&hash) {
-                state.reclaiming.insert(hash, Reclaim::new(blob.bytes));
+                state.reclaims.insert(hash, Reclaim::new(blob.bytes));
             }
         }
         failed
@@ -624,22 +631,22 @@ impl Inner {
                 }
             };
             let mut state = self.lock();
-            let protected = state.is_protected(&hash);
+            let is_protected = state.is_protected(&hash);
             let Some(entry) = state.entries.get_mut(&hash) else {
                 continue;
             };
             match measured {
                 Some((bytes, size)) => {
                     let bytes = bytes.max(self.config.min_entry_bytes);
-                    (entry.bytes, entry.size, entry.missing) = (bytes, size, false);
+                    (entry.bytes, entry.size, entry.is_missing) = (bytes, size, false);
                 }
-                None if protected => {}
-                None if entry.missing => {
+                None if is_protected => {}
+                None if entry.is_missing => {
                     state.remove(hash);
                     state.cancel_reclaim(&hash);
                     debug!(%hash, "dropped the entry of a blob not in the store");
                 }
-                None => entry.missing = true,
+                None => entry.is_missing = true,
             }
         }
         failed
@@ -651,13 +658,13 @@ impl Inner {
     /// collection loop ends at its first error, and does not start again.
     /// Returns the number of blobs the store could not report. They stay
     /// reclaiming.
-    async fn measure_reclaiming(&self) -> usize {
-        let hashes: Vec<Hash> = self.lock().reclaiming.keys().copied().collect();
+    async fn measure_reclaims(&self) -> usize {
+        let hashes: Vec<Hash> = self.lock().reclaims.keys().copied().collect();
         let mut failed = 0;
         for hash in hashes {
             match self.store.blobs().status(hash).await {
                 Ok(BlobStatus::NotFound) => {
-                    self.lock().reclaiming.remove(&hash);
+                    self.lock().reclaims.remove(&hash);
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -666,12 +673,12 @@ impl Inner {
                 }
             }
         }
-        let stalled = self
+        let is_stalled = self
             .lock()
-            .reclaiming
+            .reclaims
             .values()
             .any(|reclaim| reclaim.since.elapsed() >= RECLAIM_STALL);
-        if self.reclaim_stalled.swap(stalled, Ordering::Relaxed) != stalled && stalled {
+        if self.is_reclaim_stalled.swap(is_stalled, Ordering::Relaxed) != is_stalled && is_stalled {
             warn!(
                 after_s = RECLAIM_STALL.as_secs(),
                 "evicted blobs are still in the store; is garbage collection on?"
@@ -688,29 +695,29 @@ impl Inner {
             entries,
             temp_tagged,
             tagged,
-            reclaiming,
+            reclaims,
             usage,
             ..
         } = &mut *state;
-        let held = |hash: &Hash| tagged.hashes.contains_key(hash) || temp_tagged.contains(hash);
+        let is_held = |hash: &Hash| tagged.hashes.contains_key(hash) || temp_tagged.contains(hash);
         let cached = entries
             .iter()
-            .filter(|(hash, _)| !held(hash))
+            .filter(|(hash, _)| !is_held(hash))
             .map(|(_, entry)| entry.bytes)
             .sum();
         let tagged_bytes = tagged.hashes.values().map(|blob| blob.bytes).sum();
         // Blobs held again are no longer reclaiming.
-        reclaiming.retain(|hash, _| !entries.contains_key(hash) && !held(hash));
-        let reclaiming_bytes = reclaiming.values().map(|reclaim| reclaim.bytes).sum();
+        reclaims.retain(|hash, _| !entries.contains_key(hash) && !is_held(hash));
+        let reclaiming_bytes = reclaims.values().map(|reclaim| reclaim.bytes).sum();
         let limit = match &disk.free {
             Some(Ok(free)) => {
-                self.free_unknown.store(false, Ordering::Relaxed);
+                self.is_free_unknown.store(false, Ordering::Relaxed);
                 // A stop below the floor of the limit, as `bstop` below
                 // `bcull` in cachefilesd: a fast download can fill the disk
                 // before the next pass and garbage collection free it.
-                let low = *free < self.config.min_free_bytes / 2;
-                if self.disk_low.swap(low, Ordering::Relaxed) != low {
-                    if low {
+                let is_low = *free < self.config.min_free_bytes / 2;
+                if self.is_disk_low.swap(is_low, Ordering::Relaxed) != is_low {
+                    if is_low {
                         warn!(free, "little free disk space; admitting no new blobs");
                     } else {
                         info!(free, "enough free disk space again; admitting new blobs");
@@ -722,8 +729,8 @@ impl Inner {
                 max_bytes.min(cached + reclaiming_bytes + room)
             }
             Some(Err(error)) => {
-                self.disk_low.store(false, Ordering::Relaxed);
-                if !self.free_unknown.swap(true, Ordering::Relaxed) {
+                self.is_disk_low.store(false, Ordering::Relaxed);
+                if !self.is_free_unknown.swap(true, Ordering::Relaxed) {
                     warn!(%error, "cannot read the free disk space; only the maximum limits the cache");
                 }
                 max_bytes
@@ -733,8 +740,8 @@ impl Inner {
         if limit >= max_bytes {
             self.did_evict_for_disk.store(false, Ordering::Relaxed);
         }
-        let need = if cached > share(limit, self.config.high_water) {
-            cached - share(limit, self.config.low_water)
+        let need = if cached > scale(limit, self.config.high_water) {
+            cached - scale(limit, self.config.low_water)
         } else {
             0
         };
@@ -751,51 +758,50 @@ impl Inner {
 
     /// Evicts entries until `need` bytes are released, and queues the removal of their tags.
     fn release(&self, need: u64, limit: u64) -> Usage {
-        let for_disk = limit < self.max_bytes.load(Ordering::Relaxed);
+        let is_for_disk = limit < self.max_bytes.load(Ordering::Relaxed);
         let candidates = self.lock().candidates();
         // Sorted outside the lock, which every use takes: at 100k entries
         // the sort takes about 16 ms.
-        let order = candidates.into_order(share(limit, self.config.probation_share));
-        if for_disk && !self.did_evict_for_disk.swap(true, Ordering::Relaxed) {
+        let order = candidates.into_order(scale(limit, self.config.probation_share));
+        if is_for_disk && !self.did_evict_for_disk.swap(true, Ordering::Relaxed) {
             warn!(
                 limit,
                 "less than min_free_bytes is free on disk, so the cache evicts below its maximum"
             );
         }
         let mut state = self.lock();
-        if for_disk {
+        if is_for_disk {
             state.stats.disk_passes += 1;
         } else {
             state.stats.limit_passes += 1;
         }
         let mut released = 0;
-        let mut count = 0usize;
+        let mut entries = 0usize;
         for candidate in order {
             if released >= need {
                 break;
             }
             let hash = candidate.hash;
-            // Used since the sort: keep it.
-            let unchanged = state
+            let is_unused_since_sort = state
                 .entries
                 .get(&hash)
                 .is_some_and(|entry| entry.last_used_ms == candidate.last_used_ms);
-            if !unchanged || state.is_protected(&hash) {
+            if !is_unused_since_sort || state.is_protected(&hash) {
                 continue;
             }
             if let Some(bytes) = state.evict(hash) {
                 released += bytes;
-                count += 1;
+                entries += 1;
                 debug!(%hash, bytes, "evicted");
             }
         }
         let usage = state.usage;
         info!(
             released,
-            entries = count,
+            entries,
             cached = usage.cached,
             limit = usage.limit,
-            for_disk,
+            for_disk = is_for_disk,
             "evicted blobs"
         );
         usage
@@ -826,7 +832,7 @@ impl Inner {
 
 /// What woke the eviction task.
 enum Event {
-    Woken,
+    Wake,
     Pass,
     Save,
 }
@@ -837,28 +843,28 @@ async fn run(inner: Arc<Inner>) {
     let first_save = tokio::time::Instant::now() + inner.config.save_interval;
     let mut saves = tokio::time::interval_at(first_save, inner.config.save_interval);
     saves.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut failing = false;
+    let mut is_failing = false;
     loop {
         let event = tokio::select! {
-            () = inner.wake.notified() => Event::Woken,
+            () = inner.wake.notified() => Event::Wake,
             () = tokio::time::sleep_until(next_pass) => Event::Pass,
             _ = saves.tick() => Event::Save,
         };
         match event {
-            Event::Woken => {
+            Event::Wake => {
                 next_pass = next_pass.min(tokio::time::Instant::now() + inner.pause());
             }
             Event::Pass => {
                 match inner.pass().await {
-                    Ok(_) if failing => {
+                    Ok(_) if is_failing => {
                         info!("eviction passes work again");
-                        failing = false;
+                        is_failing = false;
                     }
                     Ok(_) => {}
                     // Logged once per failure streak, since passes come often.
-                    Err(error) if !failing => {
+                    Err(error) if !is_failing => {
                         warn!(%error, "eviction pass failed");
-                        failing = true;
+                        is_failing = true;
                     }
                     Err(error) => debug!(%error, "eviction pass failed again"),
                 }
@@ -880,7 +886,7 @@ async fn run(inner: Arc<Inner>) {
     clippy::cast_sign_loss,
     reason = "a share of a byte count needs no more precision than f64 has, and is positive"
 )]
-fn share(bytes: u64, share: f64) -> u64 {
+fn scale(bytes: u64, share: f64) -> u64 {
     (bytes as f64 * share) as u64
 }
 
@@ -908,7 +914,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_tags_are_every_tag_but_the_membership_tags() {
+    async fn list_other_tags_skips_the_membership_tags() {
         let store = MemStore::new();
         let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 30))
             .await
@@ -923,7 +929,7 @@ mod tests {
         for name in names {
             tags.set(name, HashAndFormat::raw(hash)).await.unwrap();
         }
-        let other_tags = cache.inner.other_tags().await.unwrap();
+        let other_tags = cache.inner.list_other_tags().await.unwrap();
         let listed: Vec<Tag> = other_tags.into_iter().map(|(name, _)| name).collect();
         assert_eq!(listed, names.map(Tag::from));
     }

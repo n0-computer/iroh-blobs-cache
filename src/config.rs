@@ -122,9 +122,9 @@ impl CacheConfig {
     /// Returns the tag prefix, or an error if the configuration cannot work.
     pub(crate) fn validate(&self) -> Result<Prefix, CacheError> {
         // Written so that NaN fails too.
-        let watermarks =
+        let has_valid_watermarks =
             self.low_water > 0.0 && self.low_water <= self.high_water && self.high_water <= 1.0;
-        let reason = if !watermarks {
+        let reason = if !has_valid_watermarks {
             "watermarks must satisfy 0 < low_water <= high_water <= 1"
         } else if !(0.0..=1.0).contains(&self.probation_share) {
             "probation_share must be between 0 and 1"
