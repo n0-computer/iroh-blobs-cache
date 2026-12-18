@@ -9,10 +9,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/n0-computer/iroh-blobs-cache/ci.yaml?branch=main&style=flat-square&label=CI)](https://github.com/n0-computer/iroh-blobs-cache/actions/workflows/ci.yaml)
 
 
-**Work in progress**
+**🚨 Work in progress 🚨**
 
-A size-bounded, least-recently-used cache over an
-[iroh-blobs] store.
+A size-bounded, least-recently-used cache over an [iroh-blobs] store.
 
 ```rust
 // Any store works. Turn its garbage collection on: it deletes what the
@@ -82,7 +81,10 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   about 3 KiB each, and that file never shrinks. Tagged content, including the children of hash
   sequence tags, is measured too, and not counted. With `store_dir`,
   `blobs.db` counts as overhead, and the limit keeps `min_free_bytes` of the
-  disk free.
+  disk free. If other files leave less than that free, the limit falls to
+  what the cache holds. Each pass after a garbage collection then evicts
+  down to 85% of it, so the cache can empty, as in cachefilesd. The first
+  such pass logs a warning.
 - iroh-blobs cannot run garbage collection on demand
   ([#235](https://github.com/n0-computer/iroh-blobs/issues/235)). Evicted
   bytes count as reclaiming until the store no longer has them. A warning
