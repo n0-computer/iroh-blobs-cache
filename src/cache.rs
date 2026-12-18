@@ -377,14 +377,16 @@ impl Inner {
         }
         let state_file = self.snapshot.as_ref().map(|snapshot| snapshot.path());
         let disk = Disk::measure(self.config.store_dir.clone(), state_file).await;
-        let (usage, need) = self.account(&disk);
+        // The account and the release must see the same maximum.
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        let (usage, need) = self.account(&disk, max_bytes);
         let pass_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.pass_ms.store(pass_ms, Ordering::Relaxed);
         debug!(?usage, took_ms = pass_ms, "measured the cache");
         if need == 0 {
             return Ok(usage);
         }
-        let usage = self.release(need, usage.limit);
+        let usage = self.release(need, usage.limit, max_bytes);
         self.flush().await?;
         Ok(usage)
     }
@@ -683,8 +685,7 @@ impl Inner {
     }
 
     /// Returns the usage, with the limit, and the bytes to release to get to the low water mark.
-    fn account(&self, disk: &Disk) -> (Usage, u64) {
-        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+    fn account(&self, disk: &Disk, max_bytes: u64) -> (Usage, u64) {
         let mut state = self.lock();
         let State {
             entries,
@@ -760,8 +761,8 @@ impl Inner {
     }
 
     /// Evicts entries until `need` bytes are released, and queues the removal of their tags.
-    fn release(&self, need: u64, limit: u64) -> Usage {
-        let is_for_disk = limit < self.max_bytes.load(Ordering::Relaxed);
+    fn release(&self, need: u64, limit: u64, max_bytes: u64) -> Usage {
+        let is_for_disk = limit < max_bytes;
         let candidates = self.lock().candidates();
         // The sort runs without the lock, since every use takes the lock. At
         // 100k entries the sort takes about 16 ms.
