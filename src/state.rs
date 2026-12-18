@@ -11,7 +11,7 @@ use std::{
 
 use iroh_blobs::{Hash, HashAndFormat, api::Tag};
 
-use crate::{GroupUsage, Stats, Usage};
+use crate::usage::{GroupUsage, Stats, Usage};
 
 /// Number of evicted hashes kept to count refetches, 128 KiB.
 const EVICTED_RING: usize = 4096;
@@ -106,7 +106,7 @@ pub(crate) struct ForeignTag;
 
 impl Default for Prefix {
     fn default() -> Self {
-        Self(crate::DEFAULT_TAG_PREFIX.to_owned())
+        Self(crate::config::DEFAULT_TAG_PREFIX.to_owned())
     }
 }
 
