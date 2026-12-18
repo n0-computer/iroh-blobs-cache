@@ -897,18 +897,37 @@ fn scale(bytes: u64, share: f64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use iroh_blobs::store::mem::MemStore;
     use n0_future::future::poll_once;
 
     use super::*;
 
-    #[tokio::test]
-    async fn only_a_new_entry_wakes_the_eviction_task() {
-        let cache = BlobCache::new(MemStore::new(), CacheConfig::new(1 << 30))
+    /// Returns a cache over `store` with its eviction task stopped.
+    async fn setup_cache(store: &MemStore) -> BlobCache {
+        let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 30))
             .await
             .unwrap();
         cache.task.abort();
         tokio::task::yield_now().await;
+        cache
+    }
+
+    /// Adds entries for `hashes`, sets their tags, and evicts them, so their removals are queued.
+    async fn setup_queued_removals(cache: &BlobCache, hashes: &[Hash]) {
+        for &hash in hashes {
+            cache.touch(hash, None).await.unwrap();
+        }
+        let mut state = cache.inner.lock();
+        for &hash in hashes {
+            state.evict(hash);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_new_entry_wakes_the_eviction_task() {
+        let cache = setup_cache(&MemStore::new()).await;
         let hash = Hash::new(b"blob");
         cache.touch(hash, None).await.unwrap();
         assert!(poll_once(cache.inner.wake.notified()).await.is_some());
@@ -919,12 +938,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_touch_applies_only_its_own_tag() {
+        let cache = setup_cache(&MemStore::new()).await;
+        let [kept, evicted, other] = ["kept", "evicted", "other"].map(Hash::new);
+        cache.touch(kept, None).await.unwrap();
+        setup_queued_removals(&cache, &[evicted, other]).await;
+        let applied_ops = cache.inner.lock().applied_ops;
+        cache.touch(Hash::new(b"new"), None).await.unwrap();
+        cache.touch(evicted, None).await.unwrap();
+        assert_eq!(cache.inner.lock().applied_ops, applied_ops + 2);
+        let next_op = cache.inner.lock().next_op();
+        assert!(matches!(next_op, Some(TagOp::Delete(_))), "{next_op:?}");
+        cache.touch(kept, None).await.unwrap();
+        assert_eq!(cache.inner.lock().applied_ops, applied_ops + 2);
+    }
+
+    #[tokio::test]
+    async fn a_touch_runs_between_two_changes_of_a_flush() {
+        let cache = setup_cache(&MemStore::new()).await;
+        let evicted = ["a", "b", "c", "d"].map(Hash::new);
+        setup_queued_removals(&cache, &evicted).await;
+        let applied_ops = cache.inner.lock().applied_ops;
+        let mut flush = pin!(cache.inner.flush());
+        assert!(poll_once(&mut flush).await.is_none());
+        tokio::select! {
+            biased;
+            result = cache.touch(Hash::new(b"new"), None) => result.unwrap(),
+            result = &mut flush => panic!("the flush ended before the touch: {result:?}"),
+        }
+        assert_eq!(cache.inner.lock().applied_ops, applied_ops + 2);
+        let next_op = cache.inner.lock().next_op();
+        assert!(matches!(next_op, Some(TagOp::Delete(_))), "{next_op:?}");
+        flush.await.unwrap();
+        assert_eq!(cache.inner.lock().next_op(), None);
+    }
+
+    #[tokio::test]
+    async fn an_entry_of_a_blob_not_in_the_store_is_dropped() {
+        let store = MemStore::new();
+        let cache = setup_cache(&store).await;
+        cache.touch(Hash::new(b"never stored"), None).await.unwrap();
+        let fetching = Hash::new(b"being fetched");
+        let tags = store.tags();
+        let temp_tag = tags.temp_tag(HashAndFormat::raw(fetching)).await.unwrap();
+        cache.touch(fetching, None).await.unwrap();
+        // A blob must be missing in two passes in a row.
+        assert_eq!(cache.evict().await.unwrap().entries, 2);
+        drop(temp_tag);
+        assert_eq!(cache.evict().await.unwrap().entries, 1);
+        assert_eq!(cache.evict().await.unwrap().entries, 0);
+    }
+
+    #[tokio::test]
+    async fn a_blob_fetched_after_a_pass_found_it_missing_keeps_its_entry() {
+        let store = MemStore::new();
+        let cache = setup_cache(&store).await;
+        let data = b"fetched late";
+        let hash = Hash::new(data);
+        cache.touch(hash, Some("site")).await.unwrap();
+        assert_eq!(cache.evict().await.unwrap().entries, 1);
+        let stored = store.add_slice(data).temp_tag().await.unwrap().hash();
+        assert_eq!(stored, hash);
+        assert_eq!(cache.evict().await.unwrap().entries, 1);
+        assert_eq!(cache.evict().await.unwrap().entries, 1);
+        let name = cache.inner.prefix.tag_name(Some("site"), hash);
+        assert!(store.tags().get(name).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn list_other_tags_skips_the_membership_tags() {
         let store = MemStore::new();
-        let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 30))
-            .await
-            .unwrap();
-        cache.task.abort();
+        let cache = setup_cache(&store).await;
         let hash = Hash::new(b"blob");
         cache.touch(hash, None).await.unwrap();
         cache.touch(hash, Some("a")).await.unwrap();
@@ -947,10 +1031,7 @@ mod tests {
         tags.set("cache/foo", HashAndFormat::raw(hash))
             .await
             .unwrap();
-        let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 30))
-            .await
-            .unwrap();
-        cache.task.abort();
+        let cache = setup_cache(&store).await;
         assert_eq!(tags.get("cache/foo").await.unwrap(), None);
         assert!(cache.inner.lock().entries.is_empty());
     }
@@ -958,10 +1039,7 @@ mod tests {
     #[tokio::test]
     async fn a_tag_set_during_a_reconcile_keeps_its_entry() {
         let store = MemStore::new();
-        let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 30))
-            .await
-            .unwrap();
-        cache.task.abort();
+        let cache = setup_cache(&store).await;
         let [gone, queued, added] = ["gone", "queued", "added"].map(Hash::new);
         cache.touch(gone, None).await.unwrap();
         let tags = store.tags();

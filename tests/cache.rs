@@ -183,14 +183,6 @@ async fn wait_for_gc(cache: &BlobCache) {
     }
 }
 
-/// Waits until the eviction task finished its first pass.
-///
-/// A new entry then wakes the task only after a pause of a second, so a test
-/// runs every pass it counts.
-async fn wait_for_first_pass(cache: &BlobCache) {
-    wait_until("the first pass", || async { cache.usage().limit != 0 }).await;
-}
-
 async fn has(cache: &BlobCache, hash: Hash) -> bool {
     cache.store().has(hash).await.unwrap()
 }
@@ -696,38 +688,6 @@ async fn forget_drops_the_entries_in_no_other_group() {
     close(&cache).await;
 }
 
-#[tokio::test]
-async fn an_entry_of_a_blob_not_in_the_store_is_dropped() {
-    let (_dir, cache) = setup_cache(setup_config(64 * MIB)).await;
-    wait_for_first_pass(&cache).await;
-    cache.touch(Hash::new(b"never stored"), None).await.unwrap();
-    let fetching = Hash::new(b"being fetched");
-    let temp_tag = hold(&cache, fetching).await;
-    cache.touch(fetching, None).await.unwrap();
-    // A blob must be missing in two passes in a row.
-    assert_eq!(cache.evict().await.unwrap().entries, 2);
-    drop(temp_tag);
-    assert_eq!(cache.evict().await.unwrap().entries, 1);
-    assert_eq!(cache.evict().await.unwrap().entries, 0);
-    close(&cache).await;
-}
-
-#[tokio::test]
-async fn a_blob_fetched_after_a_pass_found_it_missing_keeps_its_entry() {
-    let (_dir, cache) = setup_cache(setup_config(64 * MIB)).await;
-    wait_for_first_pass(&cache).await;
-    let bytes = generate_data(1, MIB);
-    let hash = Hash::new(&bytes);
-    cache.touch(hash, Some("site")).await.unwrap();
-    assert_eq!(cache.evict().await.unwrap().entries, 1);
-    put(&cache, bytes).await;
-    assert_eq!(cache.evict().await.unwrap().entries, 1);
-    assert_eq!(cache.evict().await.unwrap().entries, 1);
-    wait_for_gc(&cache).await;
-    assert!(has(&cache, hash).await);
-    close(&cache).await;
-}
-
 /// Adds blobs `0..5` used twice, then blobs `5..10` used once, 1 MiB each.
 ///
 /// The blobs used twice are the oldest.
@@ -846,21 +806,50 @@ async fn a_group_goes_with_its_last_entry() {
     close(&cache).await;
 }
 
+/// Opens a file store in `dir` with a cache over it, and a second cache with the prefix `media/`.
+///
+/// Both caches keep their state in `dir`.
+async fn open_two_caches(dir: &Path) -> (BlobCache, BlobCache) {
+    let one = open(dir, setup_config(64 * MIB)).await;
+    let media = setup_config(64 * MIB)
+        .with_tag_prefix("media/")
+        .with_state_dir(dir);
+    let two = BlobCache::new(one.store().clone(), media).await.unwrap();
+    (one, two)
+}
+
 #[tokio::test]
 async fn two_caches_keep_their_order_in_one_state_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let one = open(dir.path(), setup_config(64 * MIB)).await;
-    let media = setup_config(64 * MIB).with_tag_prefix("media/");
-    let two = BlobCache::new(one.store().clone(), media.with_state_dir(dir.path()))
-        .await
-        .unwrap();
-    add(&one, 1).await;
-    add(&two, 2).await;
+    let (one, two) = open_two_caches(dir.path()).await;
+    add_in(&one, 1, MIB, Some("a")).await;
+    add_in(&two, 2, MIB, Some("x")).await;
+    add_in(&one, 3, MIB, Some("b")).await;
+    add_in(&two, 4, MIB, Some("y")).await;
+    let mut orders = Vec::new();
+    for cache in [&one, &two] {
+        cache.evict().await.unwrap();
+        orders.push(cache.groups());
+    }
+    let names: Vec<Vec<&str>> = orders
+        .iter()
+        .map(|groups| groups.iter().map(|group| group.name.as_str()).collect())
+        .collect();
+    assert_eq!(names, [["b", "a"], ["y", "x"]]);
     two.shutdown().await.unwrap();
     close(&one).await;
+    drop((one, two));
     for file in ["cache-state", "media-state"] {
         assert!(dir.path().join(file).is_file(), "{file}");
     }
+
+    let (one, two) = open_two_caches(dir.path()).await;
+    for (cache, groups) in [&one, &two].into_iter().zip(&orders) {
+        cache.evict().await.unwrap();
+        assert_eq!(&cache.groups(), groups);
+    }
+    two.shutdown().await.unwrap();
+    close(&one).await;
 }
 
 #[tokio::test]
