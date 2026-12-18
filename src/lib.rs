@@ -42,7 +42,7 @@ mod error;
 mod state;
 mod usage;
 
-/// The iroh-blobs crate, whose types appear in this crate's API.
+/// The iroh-blobs crate, for the types in this crate's API.
 pub use iroh_blobs;
 
 pub use crate::{

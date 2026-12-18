@@ -142,7 +142,7 @@ impl BlobCache {
             None => Default::default(),
         };
         // An entry without a saved use was most likely added after the last
-        // save, so it gets the time of that save.
+        // save, so its last use is the time of the save.
         let unknown_ms = saved_at.map_or_else(state::now_ms, state::time_ms);
         inner.lock().seed_uses(&uses, unknown_ms);
         info!(entries, saved = uses.len(), "blob cache started");
@@ -186,7 +186,7 @@ impl BlobCache {
         Ok(())
     }
 
-    /// Returns every group that has entries, most recently used first.
+    /// Returns every group with entries, most recently used first.
     #[must_use]
     pub fn groups(&self) -> Vec<GroupUsage> {
         self.inner.lock().group_usages()
@@ -243,7 +243,7 @@ impl BlobCache {
     ///
     /// Returns `false` for a blob above [`CacheConfig::max_entry_share`] of
     /// the limit, and while the last pass found less than half of
-    /// [`CacheConfig::min_free_bytes`] free on disk. A reader that gets `false`
+    /// [`CacheConfig::min_free_bytes`] free on disk. On `false`, the reader
     /// skips [`Self::touch`], so the blob goes with the next garbage collection.
     #[must_use]
     pub fn admits(&self, size: u64) -> bool {
@@ -635,9 +635,8 @@ impl Inner {
                     (entry.bytes, entry.size, entry.is_missing) = (bytes, size, false);
                 }
                 None if is_protected => {}
-                // A reader touches a blob before its first fetch, and its temp
-                // tag can end between the listing and the measure, so a single
-                // miss is not enough.
+                // A reader's temp tag can end between the listing and the
+                // measure, so a single miss is not enough.
                 None if entry.is_missing => {
                     state.remove(hash);
                     state.cancel_reclaim(&hash);
@@ -709,9 +708,8 @@ impl Inner {
         let limit = match &disk.free {
             Some(Ok(free)) => {
                 self.is_free_unknown.store(false, Ordering::Relaxed);
-                // Admission stops at half the free space the limit keeps, as
-                // `bstop` in cachefilesd: a download can fill the disk before
-                // the next pass.
+                // Admission stops at half the free space the limit keeps,
+                // since a download can fill the disk before the next pass.
                 let is_low = *free < self.config.min_free_bytes / 2;
                 if self.is_disk_low.swap(is_low, Ordering::Relaxed) != is_low {
                     if is_low {

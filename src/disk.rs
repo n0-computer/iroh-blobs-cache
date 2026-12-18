@@ -109,7 +109,7 @@ impl Snapshot {
         let path = self.path();
         let saved_at = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let uses = match std::fs::read(&path) {
-            // The tags still say what is cached, so a lost file only costs
+            // The tags still list the cached blobs, so a lost file only costs
             // the order of use.
             Ok(bytes) => decode(&bytes).unwrap_or_else(|| {
                 warn!(path = %path.display(), "ignoring an unreadable cache state");

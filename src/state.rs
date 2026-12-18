@@ -312,7 +312,7 @@ pub(crate) type MembershipTags = HashMap<Hash, Vec<Option<String>>>;
 pub(crate) struct State {
     pub(crate) prefix: Prefix,
     pub(crate) entries: HashMap<Hash, Entry>,
-    /// Every blob that temp tags kept at the last pass, roots and children.
+    /// Every blob the temp tags kept at the last pass, roots and children.
     pub(crate) temp_tagged: HashSet<Hash>,
     pub(crate) tagged: TaggedContent,
     pub(crate) reclaims: HashMap<Hash, Reclaim>,
