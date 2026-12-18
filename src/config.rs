@@ -20,11 +20,8 @@ pub struct CacheConfig {
     /// Upper bound for cached content. Tagged content and overhead do not count.
     pub max_bytes: u64,
     /// Bytes each entry counts at least, for its records in the store's database.
-    ///
-    /// Small blobs take more of the disk than their size: the store keeps
-    /// them in its database, with their tags, and the database never shrinks.
     pub min_entry_bytes: u64,
-    /// Largest share of the limit that one blob may take, see [`BlobCache::admits`].
+    /// Largest share of the limit a single blob may take, see [`BlobCache::admits`].
     pub max_entry_share: f64,
     /// Disk space to leave free, if [`Self::store_dir`] is set.
     ///
@@ -33,17 +30,14 @@ pub struct CacheConfig {
     pub min_free_bytes: u64,
     /// Share of the limit above which eviction starts.
     pub high_water: f64,
-    /// Share of the limit that eviction brings the cached content down to.
+    /// Share of the limit eviction brings the cached content down to.
     pub low_water: f64,
-    /// Share of the limit that entries used once may take before they go first.
+    /// Share of the limit entries used once may take before they go first.
     ///
-    /// Zero makes them always go first. One makes eviction least recently
-    /// used first, without regard to the number of uses.
+    /// Zero makes them always go first. One makes eviction ignore the number
+    /// of uses.
     pub probation_share: f64,
     /// Shortest time since the last use for a use to count as another one.
-    ///
-    /// A video read in many range requests then counts as one use, and stays
-    /// on probation.
     pub use_gap: Duration,
     /// Interval of eviction passes, longer if passes take more than a tenth of the time.
     pub eviction_interval: Duration,
@@ -55,9 +49,9 @@ pub struct CacheConfig {
     pub state_dir: Option<PathBuf>,
     /// Prefix of the cache's membership tags: a name and a `/`, such as `cache/`.
     ///
-    /// The cache owns every tag under it, and caches that share a store need
-    /// different prefixes. The name is ASCII letters, digits, `-`, `_` and
-    /// `.`, so that no prefix is the start of another.
+    /// The cache owns every tag under it, and deletes the ones it did not
+    /// set. Caches sharing a store need different prefixes. The name is ASCII
+    /// letters, digits, `-`, `_` and `.`.
     pub tag_prefix: String,
 }
 
@@ -73,8 +67,10 @@ impl CacheConfig {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
+            // The store keeps a small blob in its database, at about 3 KiB
+            // with its tags, and the database never shrinks.
             min_entry_bytes: 4 * 1024,
-            // As Chromium's HTTP cache.
+            // Chromium's HTTP cache uses this share too.
             max_entry_share: 0.125,
             min_free_bytes: 1024 * 1024 * 1024,
             // Bytes that wait for garbage collection do not count as cached,
@@ -82,6 +78,7 @@ impl CacheConfig {
             high_water: 0.95,
             low_water: 0.85,
             probation_share: 0.1,
+            // A video read in many range requests counts as a single use.
             use_gap: Duration::from_secs(60),
             eviction_interval: Duration::from_secs(10),
             save_interval: Duration::from_secs(300),
@@ -121,7 +118,7 @@ impl CacheConfig {
 
     /// Returns the tag prefix, or an error if the configuration cannot work.
     pub(crate) fn validate(&self) -> Result<Prefix, CacheError> {
-        // Written so that NaN fails too.
+        // Every comparison with NaN is false, so NaN fails too.
         let has_valid_watermarks =
             self.low_water > 0.0 && self.low_water <= self.high_water && self.high_water <= 1.0;
         let reason = if !has_valid_watermarks {

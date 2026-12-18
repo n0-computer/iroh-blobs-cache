@@ -1,4 +1,4 @@
-//! The error of the cache's operations.
+//! The error of a cache operation.
 
 use n0_error::{AnyError, e, stack_error};
 
@@ -12,7 +12,7 @@ pub enum CacheError {
     /// The configuration cannot work.
     #[error("invalid cache configuration: {reason}")]
     Config {
-        /// What is wrong with it.
+        /// The requirement the configuration breaks.
         reason: &'static str,
     },
     /// The store did not carry out a request.

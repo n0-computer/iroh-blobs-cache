@@ -1,9 +1,4 @@
 //! Files on disk: the sizes of the store's files, and the saved order of use.
-//!
-//! The order of use is a plain file, rewritten as a whole: `<name>-state`,
-//! for the tag prefix `<name>/`, holds a magic, a version byte, and the uses
-//! in postcard. Losing it only costs the order, so an unreadable file is
-//! ignored with a warning.
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -25,18 +20,18 @@ use crate::state::{Prefix, State};
 const STORE_DB_FILE: &str = "blobs.db";
 /// Size of a chunk group, the unit of the outboard.
 const BLOCK_BYTES: u64 = 16 * 1024;
-/// Size of one outboard entry: two hashes.
+/// Size of a single outboard entry: two hashes.
 const OUTBOARD_ENTRY_BYTES: u64 = 64;
 const MAGIC: &[u8; 4] = b"IBCS";
 const VERSION: u8 = 1;
 
-/// Saved uses: last use in milliseconds since the Unix epoch, and count.
+/// The last use of each blob, in milliseconds since the Unix epoch, and its use count.
 pub(crate) type Uses = HashMap<Hash, (u64, u8)>;
 
-/// The files around the blobs, as one measure found them.
+/// The files around the blobs, as a single measure found them.
 #[derive(Debug)]
 pub(crate) struct Disk {
-    /// Allocated bytes of the store's database and the cache's state file.
+    /// Disk space of the store's database and the cache's state file.
     pub(crate) overhead: u64,
     /// Free space on the store's disk, or `None` without a store directory.
     pub(crate) free: Option<io::Result<u64>>,
@@ -70,13 +65,12 @@ impl Disk {
 }
 
 /// Returns the bytes a blob of `size` takes with `present` bytes of data, and its outboard.
-///
-/// The outboard holds one entry for each pair of chunk groups below the root.
 pub(crate) fn blob_bytes(present: u64, size: u64) -> u64 {
+    // The outboard holds an entry for each pair of chunk groups below the root.
     present + (size.div_ceil(BLOCK_BYTES).max(1) - 1) * OUTBOARD_ENTRY_BYTES
 }
 
-/// Returns the disk space a file occupies, which is less than its length if it is sparse.
+/// Returns the disk space a file occupies, less than its length for a sparse file.
 #[cfg(unix)]
 fn allocated_size(metadata: &Metadata) -> u64 {
     metadata.blocks() * 512
@@ -87,7 +81,7 @@ fn allocated_size(metadata: &Metadata) -> u64 {
     metadata.len()
 }
 
-/// The saved order of use of one cache.
+/// The saved order of use of a single cache, in the file `<name>-state`.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     dir: PathBuf,
@@ -115,6 +109,8 @@ impl Snapshot {
         let path = self.path();
         let saved_at = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let uses = match std::fs::read(&path) {
+            // The tags still say what is cached, so a lost file only costs
+            // the order of use.
             Ok(bytes) => decode(&bytes).unwrap_or_else(|| {
                 warn!(path = %path.display(), "ignoring an unreadable cache state");
                 Uses::new()
@@ -133,7 +129,7 @@ impl Snapshot {
     /// A crash thus leaves one or the other. This blocks.
     pub(crate) fn save(&self, state: &Mutex<State>) -> io::Result<()> {
         let _save = self.saves.lock().expect("poisoned");
-        // Taken under the save lock, so that saves happen in order.
+        // The uses are read under the save lock, so that saves happen in order.
         let uses = state.lock().expect("poisoned").uses();
         let bytes = encode(uses).map_err(io::Error::other)?;
         std::fs::create_dir_all(&self.dir)?;
@@ -148,7 +144,7 @@ impl Snapshot {
     }
 }
 
-/// Returns the contents of a state file with `uses`.
+/// Returns a state file with `uses`: the magic, the version, and the uses in postcard.
 fn encode(uses: impl IntoIterator<Item = (Hash, u64, u8)>) -> postcard::Result<Vec<u8>> {
     let entries: Vec<([u8; 32], u64, u8)> = uses
         .into_iter()

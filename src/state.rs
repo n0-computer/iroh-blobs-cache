@@ -1,8 +1,4 @@
 //! The state of a cache in memory, and the membership tags it queues.
-//!
-//! Every change happens under one lock and without an await, so a dropped
-//! future cannot leave the state half changed. Tag changes are queued in the
-//! same step, and applied afterwards, each after the older changes to its tag.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map},
@@ -22,7 +18,7 @@ pub(crate) enum TagOp {
     /// Sets the tag to the raw blob.
     Set(Tag, Hash),
     Delete(Tag),
-    /// Deletes every tag that starts with these bytes.
+    /// Deletes every tag starting with these bytes.
     DeletePrefix(Vec<u8>),
 }
 
@@ -36,10 +32,7 @@ impl TagOp {
     }
 }
 
-/// The prefix of every membership tag of a cache, such as `cache/`.
-///
-/// It is a name and a `/`, so the prefixes of two caches are never prefixes
-/// of one another. The name also names the cache's state file.
+/// The start of every membership tag of a cache: a name and a `/`, such as `cache/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Prefix(String);
 
@@ -48,6 +41,7 @@ impl Prefix {
     ///
     /// A name is ASCII letters, digits, `-`, `_` and `.`.
     pub(crate) fn new(prefix: &str) -> Option<Self> {
+        // A name has no `/`, so no prefix is the start of another.
         let name = prefix.strip_suffix('/')?;
         let is_name = !name.is_empty()
             && name
@@ -65,16 +59,13 @@ impl Prefix {
         self.0.strip_suffix('/').unwrap_or(&self.0)
     }
 
-    /// Returns the first tag name after every name that starts with the prefix.
+    /// Returns the first tag name after every name starting with the prefix.
     pub(crate) fn end(&self) -> String {
         // `0` follows `/` in ASCII.
         format!("{}0", self.name())
     }
 
     /// Returns the membership tag of `hash` in `group`, or without a group.
-    ///
-    /// `%` and `/` in group names are escaped, so a group never reads as a
-    /// hash or as another group.
     pub(crate) fn tag_name(&self, group: Option<&str>, hash: Hash) -> Tag {
         match group {
             Some(group) => Tag::from(format!("{}{}/{hash}", self.0, escape(group))),
@@ -112,6 +103,7 @@ impl Default for Prefix {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForeignTag;
 
+/// Escapes `%` and `/` in `group`, so a group never reads as a hash or as another group.
 fn escape(group: &str) -> String {
     group.replace('%', "%25").replace('/', "%2F")
 }
@@ -133,7 +125,7 @@ fn unescape(group: &str) -> Option<String> {
     Some(out)
 }
 
-/// A group that a blob was used in, and so has a membership tag for.
+/// A single group of an entry, with its own membership tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Membership {
     /// The group, or `None` for a use without a group.
@@ -147,9 +139,7 @@ pub(crate) struct Membership {
 /// A blob in the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
-    /// Last use in any group, in milliseconds since the Unix epoch.
-    ///
-    /// Zero for an entry that only its tag told the cache about, after the start.
+    /// Last use in any group, in milliseconds since the Unix epoch, or zero if unknown.
     pub(crate) last_used_ms: u64,
     /// Number of uses at least the use gap apart, up to 255.
     pub(crate) uses: u8,
@@ -195,11 +185,10 @@ impl Entry {
     }
 
     /// Returns whether a tag in the store keeps the entry for a use in `group`.
-    ///
-    /// A use without a group adds no membership, so any tag keeps it.
     fn is_tagged(&self, group: Option<&str>) -> bool {
         let mut tags = self.groups.iter().filter(|m| m.has_tag);
         match group {
+            // A use without a group adds no membership, so any tag keeps it.
             None => tags.next().is_some(),
             Some(_) => tags.any(|m| m.group.as_deref() == group),
         }
@@ -226,7 +215,7 @@ pub(crate) struct TaggedBlob {
     pub(crate) is_complete: bool,
 }
 
-/// A blob that left the cache, and garbage collection has not deleted yet.
+/// A blob out of the cache, before garbage collection deletes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reclaim {
     pub(crate) bytes: u64,
@@ -241,7 +230,7 @@ impl Reclaim {
     }
 }
 
-/// The hashes of the last [`EVICTED_RING_LEN`] evicted blobs, the ghost queue of S3-FIFO.
+/// A ring of the last [`EVICTED_RING_LEN`] evicted hashes, as the ghost queue of S3-FIFO.
 #[derive(Debug, Default)]
 struct EvictedRing {
     /// Evictions in order, each with its sequence number.
@@ -270,7 +259,7 @@ impl EvictedRing {
     }
 }
 
-/// An entry that eviction may remove.
+/// An entry eviction may remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Candidate {
     pub(crate) last_used_ms: u64,
@@ -278,7 +267,7 @@ pub(crate) struct Candidate {
     pub(crate) bytes: u64,
 }
 
-/// The entries that eviction may remove: on probation (used once), and the rest.
+/// The entries eviction may remove: on probation (used once), and the rest.
 #[derive(Debug, Default)]
 pub(crate) struct Candidates {
     probation: Vec<Candidate>,
@@ -315,10 +304,10 @@ impl Candidates {
     }
 }
 
-/// The membership tags in the store, by blob.
+/// The groups of the membership tags in the store, by blob.
 pub(crate) type MembershipTags = HashMap<Hash, Vec<Option<String>>>;
 
-/// The state of a cache, behind one lock.
+/// The entries of a cache and their queued tag changes, behind a single lock.
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub(crate) prefix: Prefix,
@@ -331,7 +320,7 @@ pub(crate) struct State {
     ops: VecDeque<TagOp>,
     /// Number of tag changes the store applied.
     pub(crate) applied: u64,
-    /// The time of the last use, which every use moves forward.
+    /// The time of the last use. Every use moves it forward.
     clock_ms: u64,
     /// [`crate::CacheConfig::use_gap`] in milliseconds.
     use_gap_ms: u64,
@@ -350,10 +339,7 @@ impl State {
         }
     }
 
-    /// Records a use of `hash` if a tag in the store keeps it for `group`, and returns whether it did.
-    ///
-    /// A touch returns only once its tag is in the store, so an entry whose
-    /// tag is still queued takes the slow path.
+    /// Records a use if a tag in the store keeps `hash` for `group`, and returns whether it did.
     pub(crate) fn try_touch(&mut self, hash: Hash, group: Option<&str>) -> bool {
         let is_known = self
             .entries
@@ -374,12 +360,11 @@ impl State {
 
     /// Records a use of `hash` in `group`, adding an entry or a membership.
     ///
-    /// A new membership queues its tag. A use without a group adds no
-    /// membership to an entry that has one.
+    /// A new membership queues its tag. A use without a group leaves the
+    /// groups of an existing entry alone.
     pub(crate) fn touch(&mut self, hash: Hash, group: Option<&str>) {
-        // Strictly increasing, so uses keep their order within one
-        // millisecond and when the clock steps back. Wall clock time, since
-        // the order survives restarts.
+        // Uses keep their order within a millisecond and when the clock steps
+        // back. Wall clock time lets the order survive a restart.
         let now = now_ms().max(self.clock_ms + 1);
         self.clock_ms = now;
         match self.entries.entry(hash) {
@@ -426,9 +411,6 @@ impl State {
     }
 
     /// Returns whether something else keeps `hash`: another named tag or a temp tag.
-    ///
-    /// Evicting the entry of such a blob frees nothing, so it does not count
-    /// and eviction leaves it alone.
     pub(crate) fn is_protected(&self, hash: &Hash) -> bool {
         self.tagged.hashes.contains_key(hash) || self.temp_tagged.contains(hash)
     }
@@ -473,7 +455,7 @@ impl State {
         }
     }
 
-    /// Returns the entries that eviction may remove: the ones nothing else keeps.
+    /// Returns the entries eviction may remove: those nothing else keeps.
     pub(crate) fn candidates(&self) -> Candidates {
         let mut candidates = Candidates::default();
         for (hash, entry) in &self.entries {
@@ -529,9 +511,7 @@ impl State {
         usages
     }
 
-    /// Removes group `name` and the entries left without a group.
-    ///
-    /// Returns the bytes the removed entries counted as cached.
+    /// Removes group `name` and the entries left without a group, and returns their cached bytes.
     pub(crate) fn forget(&mut self, name: &str) -> u64 {
         let mut did_find = false;
         let mut emptied = Vec::new();
@@ -595,12 +575,10 @@ impl State {
         differences
     }
 
-    /// Makes the entries match the membership tags in the store.
+    /// Makes the entries match `listed`, and returns the number of entries added and removed.
     ///
-    /// Tags without an entry become entries with no known use, which go
-    /// first. Memberships without a tag go, and so do entries left without
-    /// one. Call it only while no tag change is queued or running. Returns
-    /// the number of entries added and removed.
+    /// Call it only while no tag change is queued or running. Tags without an
+    /// entry become entries with no known use, so they go first.
     pub(crate) fn reconcile(&mut self, listed: MembershipTags) -> (usize, usize) {
         let mut listed_groups: HashMap<Hash, HashSet<Option<String>>> = HashMap::new();
         for (hash, groups) in listed {
@@ -639,8 +617,7 @@ impl State {
     /// Gives entries not used since the start their saved last use and use count.
     ///
     /// Entries without a saved use get `unknown_ms` as their last use, and
-    /// stay on probation. A last use after now, saved before the clock
-    /// stepped back, counts as now: every later use follows it.
+    /// stay on probation.
     pub(crate) fn seed_uses(&mut self, saved: &HashMap<Hash, (u64, u8)>, unknown_ms: u64) {
         let now = now_ms();
         for (hash, entry) in &mut self.entries {
@@ -648,6 +625,8 @@ impl State {
                 continue;
             }
             let (last_used_ms, uses) = saved.get(hash).copied().unwrap_or((unknown_ms, 1));
+            // A use saved before the clock stepped back counts as now, so that
+            // later uses follow it.
             let last_used_ms = last_used_ms.min(now);
             entry.last_used_ms = last_used_ms;
             entry.uses = entry.uses.max(uses);
@@ -672,7 +651,7 @@ impl State {
         self.ops.front().cloned()
     }
 
-    /// Removes the oldest queued tag change, once it is applied.
+    /// Removes the oldest queued tag change, after the store applied it.
     pub(crate) fn finish_op(&mut self) {
         self.applied += 1;
         let Some(TagOp::Set(name, hash)) = self.ops.pop_front() else {

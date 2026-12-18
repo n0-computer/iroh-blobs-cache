@@ -49,7 +49,7 @@ pub struct BlobCache {
     task: Arc<AbortOnDropHandle<()>>,
 }
 
-// Not derived: the state lists every cached blob.
+// A derived Debug would list every cached blob.
 impl fmt::Debug for BlobCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlobCache")
@@ -59,6 +59,7 @@ impl fmt::Debug for BlobCache {
     }
 }
 
+/// The parts of a cache its clones and its eviction task share.
 struct Inner {
     store: Store,
     config: CacheConfig,
@@ -141,7 +142,7 @@ impl BlobCache {
             None => Default::default(),
         };
         // An entry without a saved use was most likely added after the last
-        // save, so it is new rather than old.
+        // save, so it gets the time of that save.
         let unknown_ms = saved_at.map_or_else(state::now_ms, state::time_ms);
         inner.lock().seed_uses(&uses, unknown_ms);
         info!(entries, saved = uses.len(), "blob cache started");
@@ -159,8 +160,8 @@ impl BlobCache {
     /// Records a use of `hash` in `group`, and adds an entry if it has none.
     ///
     /// Call it when a blob was stored or read, while a temp tag keeps it from
-    /// garbage collection. A use without a group adds no group to an entry
-    /// that has one. Once this returns, the entry's tag is in the store.
+    /// garbage collection. A use without a group leaves the groups of an
+    /// existing entry alone. Once this returns, the entry's tag is in the store.
     ///
     /// # Errors
     ///
@@ -238,14 +239,12 @@ impl BlobCache {
         self.inner.save().await
     }
 
-    /// Returns whether to cache a blob of `size` bytes that is about to be read.
+    /// Returns whether to cache a blob of `size` bytes before it is read.
     ///
-    /// Returns `false` for a blob larger than [`CacheConfig::max_entry_share`]
-    /// of the limit, which would push out too much else, and while the last
-    /// pass found less than half of [`CacheConfig::min_free_bytes`] free on
-    /// disk. The cache does not enforce it: a reader that gets `false` keeps
-    /// the blob with a temp tag only, without [`Self::touch`], so that it goes
-    /// with the next garbage collection.
+    /// Returns `false` for a blob above [`CacheConfig::max_entry_share`] of
+    /// the limit, and while the last pass found less than half of
+    /// [`CacheConfig::min_free_bytes`] free on disk. A reader that gets `false`
+    /// skips [`Self::touch`], so the blob goes with the next garbage collection.
     #[must_use]
     pub fn admits(&self, size: u64) -> bool {
         size <= scale(self.max_bytes(), self.inner.config.max_entry_share)
@@ -407,10 +406,10 @@ impl Inner {
         Ok(())
     }
 
-    /// Applies the oldest queued tag change, each one idempotent, and returns whether there was one.
+    /// Applies the oldest queued tag change, and returns whether there was one.
     ///
     /// Hold `tag_writes` to call it. A change leaves the queue only once the
-    /// store applied it.
+    /// store applied it, and applying it again does no harm.
     async fn apply_next(&self) -> Result<bool, CacheError> {
         let Some(op) = self.lock().next_op() else {
             return Ok(false);
@@ -428,8 +427,8 @@ impl Inner {
 
     /// Makes the entries match the membership tags, and returns the entries added and removed.
     async fn reconcile(&self) -> Result<(usize, usize), CacheError> {
-        // The listing runs without `tag_writes`, so that a touch does not
-        // wait for it.
+        // The listing runs without `tag_writes`, so that touches do not wait
+        // for the listing.
         let applied = self.lock().applied;
         let tags = self.store.tags();
         let prefix = self.prefix.as_str();
@@ -478,13 +477,12 @@ impl Inner {
         Ok(counts)
     }
 
-    /// Returns the store's named tags but the membership tags, with their content.
-    ///
-    /// The two ranges around the membership tags are listed, so that a pass
-    /// does not stream every membership tag only to skip it.
+    /// Returns the store's named tags other than the membership tags, with their content.
     async fn list_other_tags(&self) -> Result<Vec<(Tag, HashAndFormat)>, CacheError> {
         let tags = self.store.tags();
         let mut list = Vec::new();
+        // The two ranges around the membership tags leave them out, so a pass
+        // does not stream them only to skip them.
         for range in [
             ListOptions::range(..self.prefix.as_str()),
             ListOptions::range(self.prefix.end()..),
@@ -523,10 +521,10 @@ impl Inner {
         })
     }
 
-    /// Returns the blobs that `roots` keep: the roots, and the children of hash sequences.
+    /// Returns the blobs `roots` keep: the roots, and the children of hash sequences.
     ///
-    /// Also returns `false` if a hash sequence is not in the store yet, so
-    /// that its children are not known.
+    /// Also returns `false` if a hash sequence is not in the store yet, so its
+    /// children are unknown.
     async fn reach(&self, roots: &HashSet<HashAndFormat>) -> (HashSet<Hash>, bool) {
         let mut blobs = HashSet::new();
         let mut is_complete = true;
@@ -553,9 +551,8 @@ impl Inner {
         Ok(roots)
     }
 
-    /// Measures what the tags keep, and counts what they no longer keep as reclaiming.
+    /// Measures the content of `roots`, and counts what they no longer keep as reclaiming.
     ///
-    /// Blobs that were complete at the last measure are not asked for again.
     /// Returns the number of blobs the store could not report. They count as
     /// incomplete.
     async fn measure_tags(&self, roots: HashSet<HashAndFormat>) -> usize {
@@ -564,6 +561,7 @@ impl Inner {
         let mut hashes = HashMap::with_capacity(blobs.len());
         let mut failed = 0;
         for hash in blobs {
+            // A complete blob does not change.
             if let Some(&blob) = known.get(&hash).filter(|blob| blob.is_complete) {
                 hashes.insert(hash, blob);
                 continue;
@@ -604,14 +602,10 @@ impl Inner {
         failed
     }
 
-    /// Measures the entries that are not known to be complete.
+    /// Measures the entries of blobs not known to be complete, and removes those of missing blobs.
     ///
-    /// A complete blob does not change, so it is measured once. An entry of
-    /// a blob that two passes in a row find missing from the store, and that
-    /// nothing else keeps, is removed. One pass is not enough: a reader
-    /// touches a blob before its first fetch, and its temp tag can end
-    /// between the listing and the measure. Returns the number of blobs the
-    /// store could not report. Their entries keep their last measure.
+    /// Returns the number of blobs the store could not report. Their entries
+    /// keep their last measure.
     async fn measure_entries(&self) -> usize {
         let unknown: Vec<Hash> = self
             .lock()
@@ -641,6 +635,9 @@ impl Inner {
                     (entry.bytes, entry.size, entry.is_missing) = (bytes, size, false);
                 }
                 None if is_protected => {}
+                // A reader touches a blob before its first fetch, and its temp
+                // tag can end between the listing and the measure, so a single
+                // miss is not enough.
                 None if entry.is_missing => {
                     state.remove(hash);
                     state.cancel_reclaim(&hash);
@@ -652,10 +649,8 @@ impl Inner {
         failed
     }
 
-    /// Stops counting blobs that garbage collection deleted.
+    /// Stops counting blobs garbage collection deleted, and warns once if evicted blobs stay.
     ///
-    /// Warns once if evicted blobs stay in the store for long: the store's
-    /// collection loop ends at its first error, and does not start again.
     /// Returns the number of blobs the store could not report. They stay
     /// reclaiming.
     async fn measure_reclaims(&self) -> usize {
@@ -678,10 +673,12 @@ impl Inner {
             .reclaims
             .values()
             .any(|reclaim| reclaim.since.elapsed() >= RECLAIM_STALL);
+        // The store's collection loop ends at its first error, and never
+        // starts again.
         if self.is_reclaim_stalled.swap(is_stalled, Ordering::Relaxed) != is_stalled && is_stalled {
             warn!(
                 after_s = RECLAIM_STALL.as_secs(),
-                "evicted blobs are still in the store; is garbage collection on?"
+                "evicted blobs stay in the store: is garbage collection on?"
             );
         }
         failed
@@ -712,15 +709,21 @@ impl Inner {
         let limit = match &disk.free {
             Some(Ok(free)) => {
                 self.is_free_unknown.store(false, Ordering::Relaxed);
-                // A stop below the floor of the limit, as `bstop` below
-                // `bcull` in cachefilesd: a fast download can fill the disk
-                // before the next pass and garbage collection free it.
+                // Admission stops at half the free space the limit keeps, as
+                // `bstop` in cachefilesd: a download can fill the disk before
+                // the next pass.
                 let is_low = *free < self.config.min_free_bytes / 2;
                 if self.is_disk_low.swap(is_low, Ordering::Relaxed) != is_low {
                     if is_low {
-                        warn!(free, "little free disk space; admitting no new blobs");
+                        warn!(
+                            free,
+                            "little free disk space, so the cache admits no new blobs"
+                        );
                     } else {
-                        info!(free, "enough free disk space again; admitting new blobs");
+                        info!(
+                            free,
+                            "enough free disk space again, so the cache admits new blobs"
+                        );
                     }
                 }
                 // The cache may use what is free above the minimum, what it
@@ -731,7 +734,10 @@ impl Inner {
             Some(Err(error)) => {
                 self.is_disk_low.store(false, Ordering::Relaxed);
                 if !self.is_free_unknown.swap(true, Ordering::Relaxed) {
-                    warn!(%error, "cannot read the free disk space; only the maximum limits the cache");
+                    warn!(
+                        %error,
+                        "cannot read the free disk space, so only the maximum limits the cache"
+                    );
                 }
                 max_bytes
             }
@@ -760,8 +766,8 @@ impl Inner {
     fn release(&self, need: u64, limit: u64) -> Usage {
         let is_for_disk = limit < self.max_bytes.load(Ordering::Relaxed);
         let candidates = self.lock().candidates();
-        // Sorted outside the lock, which every use takes: at 100k entries
-        // the sort takes about 16 ms.
+        // The sort runs without the lock, since every use takes the lock. At
+        // 100k entries the sort takes about 16 ms.
         let order = candidates.into_order(scale(limit, self.config.probation_share));
         if is_for_disk && !self.did_evict_for_disk.swap(true, Ordering::Relaxed) {
             warn!(
@@ -837,7 +843,7 @@ enum Event {
     Save,
 }
 
-/// The eviction task: passes, and saves of the order of use.
+/// Runs the eviction task: passes, and saves of the order of use.
 async fn run(inner: Arc<Inner>) {
     let mut next_pass = tokio::time::Instant::now();
     let first_save = tokio::time::Instant::now() + inner.config.save_interval;
@@ -861,7 +867,7 @@ async fn run(inner: Arc<Inner>) {
                         is_failing = false;
                     }
                     Ok(_) => {}
-                    // Logged once per failure streak, since passes come often.
+                    // Passes come often, so a failure streak logs a single warning.
                     Err(error) if !is_failing => {
                         warn!(%error, "eviction pass failed");
                         is_failing = true;
@@ -880,6 +886,7 @@ async fn run(inner: Arc<Inner>) {
     }
 }
 
+/// Returns `share` of `bytes`, rounded down.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,

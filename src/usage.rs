@@ -12,9 +12,9 @@ use crate::BlobCache;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Usage {
-    /// Bytes of cached content, which count against the limit: what evicting every entry frees.
+    /// Bytes counted against the limit: what evicting every entry would free.
     ///
-    /// Entries of blobs that another named tag or a temp tag keeps do not count.
+    /// Entries of blobs another named tag or a temp tag keeps do not count.
     pub cached: u64,
     /// Bytes of content that named tags other than the cache's own keep.
     ///
@@ -42,11 +42,11 @@ pub struct Stats {
     pub misses: u64,
     /// Bytes of the ranges in [`Self::misses`].
     pub miss_bytes: u64,
-    /// Entries that eviction removed, not counting [`BlobCache::forget`] and [`BlobCache::clear`].
+    /// Entries eviction removed. [`BlobCache::forget`] and [`BlobCache::clear`] do not count.
     pub evicted: u64,
-    /// Bytes that the entries in [`Self::evicted`] counted.
+    /// Bytes the entries in [`Self::evicted`] counted.
     pub evicted_bytes: u64,
-    /// Eviction passes that evicted because the cached content passed the maximum's high water mark.
+    /// Eviction passes that evicted for the maximum: the cached content passed its high water mark.
     pub limit_passes: u64,
     /// Eviction passes that evicted because low free disk space lowered the limit.
     pub disk_passes: u64,
@@ -54,7 +54,7 @@ pub struct Stats {
     pub refetched: u64,
 }
 
-/// A group, as [`BlobCache::groups`] and [`BlobCache::group`] return it.
+/// A single group's entries, bytes, and last use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GroupUsage {
@@ -64,8 +64,8 @@ pub struct GroupUsage {
     pub entries: usize,
     /// Bytes of the entries, as the last eviction pass measured them.
     ///
-    /// A blob in several groups counts in each. Entries of blobs that
-    /// something else keeps count too.
+    /// A blob in several groups counts in each. Entries of blobs something
+    /// else keeps count too.
     pub bytes: u64,
     /// The last use of an entry in the group.
     pub last_used: SystemTime,
