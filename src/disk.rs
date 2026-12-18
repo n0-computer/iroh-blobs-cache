@@ -43,7 +43,7 @@ impl Disk {
     /// An unreadable file counts as empty.
     pub(crate) async fn measure(store_dir: Option<PathBuf>, state_file: Option<PathBuf>) -> Self {
         let has_store_dir = store_dir.is_some();
-        let measured = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut overhead = 0;
             let store_db = store_dir.iter().map(|dir| dir.join(STORE_DB_FILE));
             for file in store_db.chain(state_file) {
@@ -56,8 +56,8 @@ impl Disk {
             let free = store_dir.map(fs4::available_space);
             Self { overhead, free }
         })
-        .await;
-        measured.unwrap_or_else(|error| Self {
+        .await
+        .unwrap_or_else(|error| Self {
             overhead: 0,
             free: has_store_dir.then(|| Err(io::Error::other(error))),
         })
@@ -133,12 +133,12 @@ impl Snapshot {
         let uses = state.lock().expect("poisoned").uses();
         let bytes = encode(uses).map_err(io::Error::other)?;
         std::fs::create_dir_all(&self.dir)?;
-        let temp = self.dir.join(format!("{}.tmp", self.file));
-        let mut file = std::fs::File::create(&temp)?;
+        let temp_path = self.dir.join(format!("{}.tmp", self.file));
+        let mut file = std::fs::File::create(&temp_path)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, self.path())?;
+        std::fs::rename(&temp_path, self.path())?;
         sync_dir(&self.dir);
         Ok(())
     }
@@ -160,11 +160,11 @@ fn encode(uses: impl IntoIterator<Item = (Hash, u64, u8)>) -> postcard::Result<V
 fn decode(bytes: &[u8]) -> Option<Uses> {
     let rest = bytes.strip_prefix(MAGIC)?.strip_prefix(&[VERSION])?;
     let entries: Vec<([u8; 32], u64, u8)> = postcard::from_bytes(rest).ok()?;
-    let uses = entries.into_iter();
-    Some(
-        uses.map(|(hash, used, count)| (Hash::from_bytes(hash), (used, count)))
-            .collect(),
-    )
+    let uses = entries
+        .into_iter()
+        .map(|(hash, used, count)| (Hash::from_bytes(hash), (used, count)))
+        .collect();
+    Some(uses)
 }
 
 /// Makes a rename in `dir` durable, where the system needs that.

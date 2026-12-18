@@ -319,7 +319,7 @@ pub(crate) struct State {
     /// Membership tag changes not applied to the store yet, oldest first.
     ops: VecDeque<TagOp>,
     /// Number of tag changes the store applied.
-    pub(crate) applied: u64,
+    pub(crate) applied_ops: u64,
     /// The time of the last use. Every use moves it forward.
     clock_ms: u64,
     /// [`crate::CacheConfig::use_gap`] in milliseconds.
@@ -514,13 +514,13 @@ impl State {
     /// Removes group `name` and the entries left without a group, and returns their cached bytes.
     pub(crate) fn forget(&mut self, name: &str) -> u64 {
         let mut did_find = false;
-        let mut emptied = Vec::new();
+        let mut orphans = Vec::new();
         for (hash, entry) in &mut self.entries {
             let before = entry.groups.len();
             entry.groups.retain(|m| m.group.as_deref() != Some(name));
             did_find |= entry.groups.len() != before;
             if entry.groups.is_empty() {
-                emptied.push(*hash);
+                orphans.push(*hash);
             }
         }
         if !did_find {
@@ -529,7 +529,7 @@ impl State {
         self.ops
             .push_back(TagOp::DeletePrefix(self.prefix.group_prefix(name)));
         let mut bytes = 0;
-        for hash in emptied {
+        for hash in orphans {
             let is_protected = self.is_protected(&hash);
             if let Some(entry) = self.drop_entry(hash)
                 && !is_protected
@@ -553,18 +553,18 @@ impl State {
         self.usage.cached = 0;
     }
 
-    /// Returns the memberships the entries or `observed` have, but not both.
-    pub(crate) fn differences(&self, listed: &MembershipTags) -> Vec<(Hash, Option<String>)> {
+    /// Returns the memberships the entries or `tags` have, but not both.
+    pub(crate) fn differences(&self, tags: &MembershipTags) -> Vec<(Hash, Option<String>)> {
         let mut differences = Vec::new();
         for (hash, entry) in &self.entries {
-            let listed_groups = listed.get(hash);
+            let tag_groups = tags.get(hash);
             for membership in &entry.groups {
-                if !listed_groups.is_some_and(|groups| groups.contains(&membership.group)) {
+                if !tag_groups.is_some_and(|groups| groups.contains(&membership.group)) {
                     differences.push((*hash, membership.group.clone()));
                 }
             }
         }
-        for (hash, groups) in listed {
+        for (hash, groups) in tags {
             let entry = self.entries.get(hash);
             for group in groups {
                 if !entry.is_some_and(|entry| entry.has(group.as_deref())) {
@@ -575,18 +575,18 @@ impl State {
         differences
     }
 
-    /// Makes the entries match `listed`, and returns the number of entries added and removed.
+    /// Makes the entries match `tags`, and returns the number of entries added and removed.
     ///
     /// Call it only while no tag change is queued or running. Tags without an
     /// entry become entries with no known use, so they go first.
-    pub(crate) fn reconcile(&mut self, listed: MembershipTags) -> (usize, usize) {
-        let mut listed_groups: HashMap<Hash, HashSet<Option<String>>> = HashMap::new();
-        for (hash, groups) in listed {
-            listed_groups.entry(hash).or_default().extend(groups);
+    pub(crate) fn reconcile(&mut self, tags: MembershipTags) -> (usize, usize) {
+        let mut tag_groups: HashMap<Hash, HashSet<Option<String>>> = HashMap::new();
+        for (hash, groups) in tags {
+            tag_groups.entry(hash).or_default().extend(groups);
         }
-        let mut emptied = Vec::new();
+        let mut orphans = Vec::new();
         for (hash, entry) in &mut self.entries {
-            let groups = listed_groups.remove(hash).unwrap_or_default();
+            let groups = tag_groups.remove(hash).unwrap_or_default();
             entry.groups.retain(|m| groups.contains(&m.group));
             for group in groups {
                 if !entry.has(group.as_deref()) {
@@ -599,15 +599,15 @@ impl State {
                 }
             }
             if entry.groups.is_empty() {
-                emptied.push(*hash);
+                orphans.push(*hash);
             }
         }
-        let removed = emptied.len();
-        for hash in emptied {
+        let removed = orphans.len();
+        for hash in orphans {
             self.drop_entry(hash);
         }
-        let added = listed_groups.len();
-        for (hash, groups) in listed_groups {
+        let added = tag_groups.len();
+        for (hash, groups) in tag_groups {
             self.entries.insert(hash, Entry::new(0, groups, true));
             self.usage.entries += 1;
         }
@@ -641,8 +641,9 @@ impl State {
 
     /// Returns the last use and the number of uses of every entry.
     pub(crate) fn uses(&self) -> Vec<(Hash, u64, u8)> {
-        let uses = self.entries.iter();
-        uses.map(|(hash, entry)| (*hash, entry.last_used_ms, entry.uses))
+        self.entries
+            .iter()
+            .map(|(hash, entry)| (*hash, entry.last_used_ms, entry.uses))
             .collect()
     }
 
@@ -653,7 +654,7 @@ impl State {
 
     /// Removes the oldest queued tag change, after the store applied it.
     pub(crate) fn finish_op(&mut self) {
-        self.applied += 1;
+        self.applied_ops += 1;
         let Some(TagOp::Set(name, hash)) = self.ops.pop_front() else {
             return;
         };
@@ -841,11 +842,11 @@ mod tests {
         state.touch(hash(1), Some("a"));
         state.touch(hash(1), Some("b"));
         state.touch(hash(2), None);
-        let listed = MembershipTags::from([
+        let tags = MembershipTags::from([
             (hash(1), vec![Some("a".into()), Some("c".into())]),
             (hash(3), vec![None]),
         ]);
-        let mut differences = state.differences(&listed);
+        let mut differences = state.differences(&tags);
         differences.sort();
         let mut expected = vec![
             (hash(1), Some("b".into())),
@@ -860,9 +861,8 @@ mod tests {
     #[test]
     fn saved_uses_apply_to_entries_not_used_since() {
         let mut state = State::default();
-        let listed =
-            MembershipTags::from([(hash(1), vec![Some("a".into())]), (hash(2), vec![None])]);
-        state.reconcile(listed);
+        let tags = MembershipTags::from([(hash(1), vec![Some("a".into())]), (hash(2), vec![None])]);
+        state.reconcile(tags);
         state.touch(hash(2), None);
         state.seed_uses(&HashMap::from([(hash(1), (5, 3)), (hash(2), (7, 9))]), 1);
         let one = &state.entries[&hash(1)];

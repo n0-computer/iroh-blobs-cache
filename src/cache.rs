@@ -323,9 +323,9 @@ impl BlobCache {
         }
         info!("shutting down the blob cache");
         self.task.abort();
-        let flushed = self.inner.flush().await;
+        let flush_result = self.inner.flush().await;
         self.inner.save().await?;
-        flushed
+        flush_result
     }
 }
 
@@ -337,7 +337,7 @@ impl Inner {
     #[tracing::instrument(level = "debug", name = "eviction pass", skip_all)]
     async fn pass(&self) -> Result<Usage, CacheError> {
         let _pass = self.passes.lock().await;
-        let started = Instant::now();
+        let start = Instant::now();
         self.flush().await?;
         if self.last_reconcile.lock().expect("poisoned").elapsed() >= RECONCILE_INTERVAL {
             let (added, removed) = self.reconcile().await?;
@@ -360,28 +360,27 @@ impl Inner {
             let tagged = &self.lock().tagged;
             !tagged.is_measured || !tagged.is_complete || tagged.roots != roots
         };
-        let mut failed = if is_tagged_stale {
+        let mut failures = if is_tagged_stale {
             self.measure_tags(roots).await
         } else {
             0
         };
-        failed += self.measure_entries().await;
-        failed += self.measure_reclaims().await;
-        if failed == 0 {
+        failures += self.measure_entries().await;
+        failures += self.measure_reclaims().await;
+        if failures == 0 {
             self.did_measure_fail.store(false, Ordering::Relaxed);
         } else if !self.did_measure_fail.swap(true, Ordering::Relaxed) {
             warn!(
-                blobs = failed,
+                blobs = failures,
                 "the store cannot report some blobs, so passes keep their last measure"
             );
         }
         let state_file = self.snapshot.as_ref().map(|snapshot| snapshot.path());
         let disk = Disk::measure(self.config.store_dir.clone(), state_file).await;
         let (usage, need) = self.account(&disk);
-        let took = started.elapsed();
-        let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-        self.pass_ms.store(took_ms, Ordering::Relaxed);
-        debug!(?usage, took_ms, "measured the cache");
+        let pass_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.pass_ms.store(pass_ms, Ordering::Relaxed);
+        debug!(?usage, took_ms = pass_ms, "measured the cache");
         if need == 0 {
             return Ok(usage);
         }
@@ -429,21 +428,21 @@ impl Inner {
     async fn reconcile(&self) -> Result<(usize, usize), CacheError> {
         // The listing runs without `tag_writes`, so that touches do not wait
         // for the listing.
-        let applied = self.lock().applied;
+        let applied_ops = self.lock().applied_ops;
         let tags = self.store.tags();
         let prefix = self.prefix.as_str();
         let mut list = tags.list_prefix(prefix).await.map_err(CacheError::store)?;
-        let mut listed = MembershipTags::new();
-        let mut foreign = Vec::new();
+        let mut membership_tags = MembershipTags::new();
+        let mut foreign_tags = Vec::new();
         while let Some(tag) = list.next().await {
             let tag = tag.map_err(CacheError::store)?;
             match self.prefix.group_of(&tag.name) {
-                Ok(group) => listed.entry(tag.hash).or_default().push(group),
-                Err(ForeignTag) => foreign.push(tag.name),
+                Ok(group) => membership_tags.entry(tag.hash).or_default().push(group),
+                Err(ForeignTag) => foreign_tags.push(tag.name),
             }
         }
         // The prefix is the cache's, and nothing would ever remove these.
-        for name in foreign {
+        for name in foreign_tags {
             warn!(
                 ?name,
                 prefix, "deleting a tag under the cache's prefix that the cache did not set"
@@ -456,23 +455,23 @@ impl Inner {
         // store decides each membership the two disagree on.
         let differences = {
             let state = self.lock();
-            if state.applied == applied {
+            if state.applied_ops == applied_ops {
                 Vec::new()
             } else {
-                state.differences(&listed)
+                state.differences(&membership_tags)
             }
         };
         for (hash, group) in differences {
             let name = self.prefix.tag_name(group.as_deref(), hash);
             let is_set = tags.get(name).await.map_err(CacheError::store)?.is_some();
-            let groups = listed.entry(hash).or_default();
-            groups.retain(|listed| *listed != group);
+            let groups = membership_tags.entry(hash).or_default();
+            groups.retain(|tag_group| *tag_group != group);
             if is_set {
                 groups.push(group);
             }
         }
-        listed.retain(|_, groups| !groups.is_empty());
-        let counts = self.lock().reconcile(listed);
+        membership_tags.retain(|_, groups| !groups.is_empty());
+        let counts = self.lock().reconcile(membership_tags);
         *self.last_reconcile.lock().expect("poisoned") = Instant::now();
         Ok(counts)
     }
@@ -557,23 +556,23 @@ impl Inner {
     /// incomplete.
     async fn measure_tags(&self, roots: HashSet<HashAndFormat>) -> usize {
         let (blobs, mut is_complete) = self.reach(&roots).await;
-        let known: HashMap<Hash, TaggedBlob> = self.lock().tagged.hashes.clone();
+        let last_measure: HashMap<Hash, TaggedBlob> = self.lock().tagged.hashes.clone();
         let mut hashes = HashMap::with_capacity(blobs.len());
-        let mut failed = 0;
+        let mut failures = 0;
         for hash in blobs {
             // A complete blob does not change.
-            if let Some(&blob) = known.get(&hash).filter(|blob| blob.is_complete) {
+            if let Some(&blob) = last_measure.get(&hash).filter(|blob| blob.is_complete) {
                 hashes.insert(hash, blob);
                 continue;
             }
-            let measured = self.measure(hash).await.unwrap_or_else(|error| {
+            let measure = self.measure(hash).await.unwrap_or_else(|error| {
                 debug!(%hash, %error, "cannot measure a tagged blob");
-                failed += 1;
+                failures += 1;
                 None
             });
-            let is_blob_complete = matches!(measured, Some((_, Some(_))));
+            let is_blob_complete = matches!(measure, Some((_, Some(_))));
             is_complete &= is_blob_complete;
-            let bytes = measured.map_or(0, |(bytes, _)| bytes);
+            let bytes = measure.map_or(0, |(bytes, _)| bytes);
             let blob = TaggedBlob {
                 bytes,
                 is_complete: is_blob_complete,
@@ -599,7 +598,7 @@ impl Inner {
                 state.reclaims.insert(hash, Reclaim::new(blob.bytes));
             }
         }
-        failed
+        failures
     }
 
     /// Measures the entries of blobs not known to be complete, and removes those of missing blobs.
@@ -607,20 +606,20 @@ impl Inner {
     /// Returns the number of blobs the store could not report. Their entries
     /// keep their last measure.
     async fn measure_entries(&self) -> usize {
-        let unknown: Vec<Hash> = self
+        let to_measure: Vec<Hash> = self
             .lock()
             .entries
             .iter()
             .filter(|(_, entry)| entry.size.is_none())
             .map(|(hash, _)| *hash)
             .collect();
-        let mut failed = 0;
-        for hash in unknown {
-            let measured = match self.measure(hash).await {
-                Ok(measured) => measured,
+        let mut failures = 0;
+        for hash in to_measure {
+            let measure = match self.measure(hash).await {
+                Ok(measure) => measure,
                 Err(error) => {
                     debug!(%hash, %error, "cannot measure a cached blob");
-                    failed += 1;
+                    failures += 1;
                     continue;
                 }
             };
@@ -629,7 +628,7 @@ impl Inner {
             let Some(entry) = state.entries.get_mut(&hash) else {
                 continue;
             };
-            match measured {
+            match measure {
                 Some((bytes, size)) => {
                     let bytes = bytes.max(self.config.min_entry_bytes);
                     (entry.bytes, entry.size, entry.is_missing) = (bytes, size, false);
@@ -645,7 +644,7 @@ impl Inner {
                 None => entry.is_missing = true,
             }
         }
-        failed
+        failures
     }
 
     /// Stops counting blobs garbage collection deleted, and warns once if evicted blobs stay.
@@ -654,7 +653,7 @@ impl Inner {
     /// reclaiming.
     async fn measure_reclaims(&self) -> usize {
         let hashes: Vec<Hash> = self.lock().reclaims.keys().copied().collect();
-        let mut failed = 0;
+        let mut failures = 0;
         for hash in hashes {
             match self.store.blobs().status(hash).await {
                 Ok(BlobStatus::NotFound) => {
@@ -663,7 +662,7 @@ impl Inner {
                 Ok(_) => {}
                 Err(error) => {
                     debug!(%hash, %error, "cannot read the status of an evicted blob");
-                    failed += 1;
+                    failures += 1;
                 }
             }
         }
@@ -680,7 +679,7 @@ impl Inner {
                 "evicted blobs stay in the store: is garbage collection on?"
             );
         }
-        failed
+        failures
     }
 
     /// Returns the usage, with the limit, and the bytes to release to get to the low water mark.
@@ -779,10 +778,10 @@ impl Inner {
         } else {
             state.stats.limit_passes += 1;
         }
-        let mut released = 0;
+        let mut released_bytes = 0;
         let mut entries = 0usize;
         for candidate in order {
-            if released >= need {
+            if released_bytes >= need {
                 break;
             }
             let hash = candidate.hash;
@@ -794,14 +793,14 @@ impl Inner {
                 continue;
             }
             if let Some(bytes) = state.evict(hash) {
-                released += bytes;
+                released_bytes += bytes;
                 entries += 1;
                 debug!(%hash, bytes, "evicted");
             }
         }
         let usage = state.usage;
         info!(
-            released,
+            released = released_bytes,
             entries,
             cached = usage.cached,
             limit = usage.limit,
@@ -825,8 +824,8 @@ impl Inner {
 
     /// Returns the pause after a pass, so that passes take a tenth of the time.
     fn pause(&self) -> Duration {
-        let took = Duration::from_millis(self.pass_ms.load(Ordering::Relaxed));
-        MIN_PASS_GAP.max(took.saturating_mul(PASS_SHARE))
+        let last_pass = Duration::from_millis(self.pass_ms.load(Ordering::Relaxed));
+        MIN_PASS_GAP.max(last_pass.saturating_mul(PASS_SHARE))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -935,8 +934,8 @@ mod tests {
             tags.set(name, HashAndFormat::raw(hash)).await.unwrap();
         }
         let other_tags = cache.inner.list_other_tags().await.unwrap();
-        let listed: Vec<Tag> = other_tags.into_iter().map(|(name, _)| name).collect();
-        assert_eq!(listed, names.map(Tag::from));
+        let other_names: Vec<Tag> = other_tags.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(other_names, names.map(Tag::from));
     }
 
     #[tokio::test]
