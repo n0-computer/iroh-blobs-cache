@@ -1,0 +1,37 @@
+[package]
+name = "iroh-blobs-cache"
+version = "0.1.0"
+edition = "2024"
+readme = "README.md"
+description = "A size-bounded, least-recently-used cache over an iroh-blobs store"
+license = "MIT OR Apache-2.0"
+authors = ["n0 team"]
+repository = "https://github.com/n0-computer/iroh-blobs-cache"
+keywords = ["iroh", "blobs", "cache", "lru"]
+categories = ["caching", "filesystem"]
+
+# Sadly this also needs to be updated in .github/workflows/ci.yaml
+rust-version = "1.91"
+
+[dependencies]
+fs4 = { version = "1", default-features = false }
+iroh-blobs = "0.105"
+n0-error = "1.0.1"
+n0-future = "0.3"
+postcard = { version = "1", features = ["use-std"] }
+tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[lints.rust]
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unused-async = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
