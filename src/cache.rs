@@ -436,7 +436,7 @@ impl Inner {
         let mut foreign_tags = Vec::new();
         while let Some(tag) = list.next().await {
             let tag = tag.map_err(CacheError::store)?;
-            match self.prefix.group_of(&tag.name) {
+            match self.prefix.group_of(&tag.name, tag.hash_and_format()) {
                 Ok(group) => membership_tags.entry(tag.hash).or_default().push(group),
                 Err(ForeignTag) => foreign_tags.push(tag.name),
             }
@@ -936,6 +936,22 @@ mod tests {
         let other_tags = cache.inner.list_other_tags().await.unwrap();
         let other_names: Vec<Tag> = other_tags.into_iter().map(|(name, _)| name).collect();
         assert_eq!(other_names, names.map(Tag::from));
+    }
+
+    #[tokio::test]
+    async fn a_start_deletes_foreign_tags_under_the_prefix() {
+        let store = MemStore::new();
+        let tags = store.tags();
+        let hash = Hash::new(b"blob");
+        tags.set("cache/foo", HashAndFormat::raw(hash))
+            .await
+            .unwrap();
+        let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 30))
+            .await
+            .unwrap();
+        cache.task.abort();
+        assert_eq!(tags.get("cache/foo").await.unwrap(), None);
+        assert!(cache.inner.lock().entries.is_empty());
     }
 
     #[tokio::test]

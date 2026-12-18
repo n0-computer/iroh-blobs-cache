@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use iroh_blobs::{Hash, HashAndFormat, api::Tag};
+use iroh_blobs::{BlobFormat, Hash, HashAndFormat, api::Tag};
 
 use crate::usage::{GroupUsage, Stats, Usage};
 
@@ -78,18 +78,27 @@ impl Prefix {
         format!("{}{}/", self.0, escape(group)).into_bytes()
     }
 
-    /// Returns the group of a membership tag, or `None` for no group.
+    /// Returns the group of the membership tag `name` of `content`, or `None` for no group.
     ///
     /// # Errors
     ///
     /// Returns [`ForeignTag`] for a tag the cache did not set.
-    pub(crate) fn group_of(&self, name: &Tag) -> Result<Option<String>, ForeignTag> {
+    pub(crate) fn group_of(
+        &self,
+        name: &Tag,
+        content: HashAndFormat,
+    ) -> Result<Option<String>, ForeignTag> {
         let rest = name.0.strip_prefix(self.0.as_bytes()).ok_or(ForeignTag)?;
         let rest = std::str::from_utf8(rest).map_err(|_| ForeignTag)?;
-        match rest.rsplit_once('/') {
-            Some((group, _)) => unescape(group).map(Some).ok_or(ForeignTag),
-            None => Ok(None),
-        }
+        let group = match rest.rsplit_once('/') {
+            Some((group, _)) => Some(unescape(group).ok_or(ForeignTag)?),
+            None => None,
+        };
+        // Eviction deletes the name the cache sets for the content, so a tag
+        // under any other name would stay forever.
+        let is_own = content.format == BlobFormat::Raw
+            && self.tag_name(group.as_deref(), content.hash) == *name;
+        is_own.then_some(group).ok_or(ForeignTag)
     }
 }
 
@@ -999,15 +1008,34 @@ mod tests {
     #[test]
     fn group_names_are_escaped_in_tags() {
         let prefix = Prefix::default();
-        let hash = hash(1);
+        let content = HashAndFormat::raw(hash(1));
         for group in ["a/b", "100%", "%2F", "", "/"] {
-            let tag = prefix.tag_name(Some(group), hash);
-            assert_eq!(prefix.group_of(&tag), Ok(Some(group.to_owned())), "{tag:?}");
+            let tag = prefix.tag_name(Some(group), content.hash);
+            let expected = Ok(Some(group.to_owned()));
+            assert_eq!(prefix.group_of(&tag, content), expected, "{tag:?}");
             assert!(tag.0.starts_with(&prefix.group_prefix(group)));
         }
-        assert_eq!(prefix.group_of(&prefix.tag_name(None, hash)), Ok(None));
-        assert_eq!(prefix.group_of(&Tag::from("offline/x")), Err(ForeignTag));
-        assert_eq!(prefix.group_of(&Tag::from("cache/100%/x")), Err(ForeignTag));
+        let ungrouped = prefix.tag_name(None, content.hash);
+        assert_eq!(prefix.group_of(&ungrouped, content), Ok(None));
+    }
+
+    #[test]
+    fn a_tag_the_cache_would_not_set_is_foreign() {
+        let prefix = Prefix::default();
+        let content = HashAndFormat::raw(hash(1));
+        for name in [
+            "offline/x".to_owned(),
+            "cache/foo".to_owned(),
+            "cache/100%/x".to_owned(),
+            format!("cache/a/b/{}", hash(1)),
+            format!("cache/a/{}", hash(2)),
+        ] {
+            let tag = Tag::from(name);
+            assert_eq!(prefix.group_of(&tag, content), Err(ForeignTag), "{tag:?}");
+        }
+        let hash_seq = HashAndFormat::hash_seq(hash(1));
+        let tag = prefix.tag_name(None, hash(1));
+        assert_eq!(prefix.group_of(&tag, hash_seq), Err(ForeignTag));
     }
 
     #[test]
@@ -1035,6 +1063,7 @@ mod tests {
     #[test]
     fn the_tags_of_another_cache_are_foreign() {
         let other = Prefix::new("cache2/").unwrap().tag_name(Some("a"), hash(1));
-        assert_eq!(Prefix::default().group_of(&other), Err(ForeignTag));
+        let content = HashAndFormat::raw(hash(1));
+        assert_eq!(Prefix::default().group_of(&other, content), Err(ForeignTag));
     }
 }
