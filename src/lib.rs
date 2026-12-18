@@ -336,7 +336,7 @@ struct Inner {
     max_bytes: AtomicU64,
     state: Arc<Mutex<State>>,
     snapshot: Option<Arc<Snapshot>>,
-    /// Wakes the eviction task early.
+    /// Wakes the eviction task early, for a new entry or limit.
     wake: Notify,
     /// Lets one eviction pass run at a time, so that two do not release the same excess.
     passes: tokio::sync::Mutex<()>,
@@ -433,13 +433,20 @@ impl BlobCache {
     /// Returns [`CacheError::Store`] if a new tag cannot be set. The use
     /// is recorded, and the next pass sets the tag.
     pub async fn touch(&self, hash: Hash, group: Option<&str>) -> Result<(), CacheError> {
-        let known = self.inner.lock().touch_existing(hash, group);
-        self.inner.wake.notify_one();
-        if known {
+        if self.inner.lock().touch_existing(hash, group) {
             return Ok(());
         }
         let _writes = self.inner.tag_writes.lock().await;
-        self.inner.lock().touch(hash, group);
+        let is_new = {
+            let mut state = self.inner.lock();
+            let is_new = !state.entries.contains_key(&hash);
+            state.touch(hash, group);
+            is_new
+        };
+        // Only a new entry can change the size of the cache.
+        if is_new {
+            self.inner.wake.notify_one();
+        }
         while self.inner.lock().is_pending(hash, group) && self.inner.apply_next().await? {}
         Ok(())
     }
@@ -1133,4 +1140,28 @@ fn store_failed(error: impl std::error::Error + Send + Sync + 'static) -> CacheE
 #[track_caller]
 fn state_failed(error: impl std::error::Error + Send + Sync + 'static) -> CacheError {
     e!(CacheError::State, AnyError::from_std(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh_blobs::store::mem::MemStore;
+    use n0_future::future::poll_once;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_new_entry_wakes_the_eviction_task() {
+        let cache = BlobCache::new(MemStore::new(), CacheConfig::new(1 << 30))
+            .await
+            .unwrap();
+        cache.task.abort();
+        tokio::task::yield_now().await;
+        let hash = Hash::new(b"blob");
+        cache.touch(hash, None).await.unwrap();
+        assert!(poll_once(cache.inner.wake.notified()).await.is_some());
+        cache.touch(hash, None).await.unwrap();
+        cache.touch(hash, Some("a")).await.unwrap();
+        cache.touch(hash, Some("a")).await.unwrap();
+        assert!(poll_once(cache.inner.wake.notified()).await.is_none());
+    }
 }

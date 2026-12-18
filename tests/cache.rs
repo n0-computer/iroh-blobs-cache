@@ -28,7 +28,7 @@ use tempfile::TempDir;
 const MIB: u64 = 1024 * 1024;
 /// A limit that tests fill a cache under, before they lower it.
 ///
-/// Every touch wakes the eviction task. A test that filled a cache under its
+/// A new entry wakes the eviction task. A test that filled a cache under its
 /// final limit could see a pass evict part of it while it fills.
 const FILL: u64 = 1024 * MIB;
 /// Garbage collection interval of most tests.
@@ -182,8 +182,8 @@ async fn wait_for_gc(cache: &BlobCache) {
 
 /// Waits until the pass that the eviction task runs at the start is done.
 ///
-/// A test that counts passes needs this: a touch only wakes the task after
-/// a pause of a second.
+/// A test that counts passes needs this: a new entry only wakes the task
+/// after a pause of a second.
 async fn wait_for_first_pass(cache: &BlobCache) {
     wait_until("the first pass", || async { cache.usage().limit != 0 }).await;
 }
