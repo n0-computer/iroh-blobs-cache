@@ -92,6 +92,9 @@ pub struct CacheConfig {
     /// Largest share of the limit that one blob may take, see [`BlobCache::admits`].
     pub max_entry_share: f64,
     /// Disk space to leave free, if [`Self::store_dir`] is set.
+    ///
+    /// The cache evicts to keep it free, down to nothing if other files take
+    /// the space.
     pub min_free_bytes: u64,
     /// Share of the limit above which eviction starts.
     pub high_water: f64,
@@ -353,6 +356,8 @@ struct Inner {
     free_unknown: AtomicBool,
     /// Whether the last pass found less than half of the minimum free on disk.
     disk_low: AtomicBool,
+    /// Whether a pass evicted for free disk space since the limit was last at the maximum.
+    did_evict_for_disk: AtomicBool,
     /// Whether the last pass found blobs that the store cannot report.
     measure_failing: AtomicBool,
     /// Whether evicted blobs stayed in the store for long at the last pass.
@@ -395,6 +400,7 @@ impl BlobCache {
             pass_ms: AtomicU64::new(0),
             free_unknown: AtomicBool::new(false),
             disk_low: AtomicBool::new(false),
+            did_evict_for_disk: AtomicBool::new(false),
             measure_failing: AtomicBool::new(false),
             reclaim_stalled: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
@@ -986,6 +992,9 @@ impl Inner {
             }
             None => max_bytes,
         };
+        if limit >= max_bytes {
+            self.did_evict_for_disk.store(false, Ordering::Relaxed);
+        }
         let need = if cached > share(limit, self.config.high_water) {
             cached - share(limit, self.config.low_water)
         } else {
@@ -1009,6 +1018,12 @@ impl Inner {
         // Sorted outside the lock, which every use takes: at 100k entries
         // the sort takes about 16 ms.
         let order = candidates.into_order(share(limit, self.config.probation_share));
+        if for_disk && !self.did_evict_for_disk.swap(true, Ordering::Relaxed) {
+            warn!(
+                limit,
+                "less than min_free_bytes is free on disk; the cache evicts below its maximum"
+            );
+        }
         let mut state = self.lock();
         if for_disk {
             state.stats.disk_passes += 1;

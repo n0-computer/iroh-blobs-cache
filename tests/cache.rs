@@ -311,6 +311,27 @@ async fn overlapping_passes_release_the_excess_once() {
 }
 
 #[tokio::test]
+async fn a_full_disk_lowers_the_limit_and_stops_admitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_with_gc(dir.path(), config(FILL), NO_GC).await;
+    for seed in 0..10 {
+        add(&cache, seed).await;
+    }
+    close(&cache).await;
+    drop(cache);
+
+    let full = config(FILL).with_min_free_bytes(u64::MAX);
+    let cache = open_with_gc(dir.path(), full, NO_GC).await;
+    let usage = cache.evict().await.unwrap();
+    assert_eq!(usage.limit, usage.cached + usage.reclaiming, "{usage:?}");
+    assert_eq!(usage.entries, 6, "{usage:?}");
+    let stats = cache.stats();
+    assert_eq!((stats.disk_passes, stats.limit_passes), (1, 0), "{stats:?}");
+    assert!(!cache.admits(1));
+    close(&cache).await;
+}
+
+#[tokio::test]
 async fn a_configuration_that_cannot_work_is_rejected() {
     let broken: [fn(&mut CacheConfig); 7] = [
         |config| config.low_water = 2.0,
