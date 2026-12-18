@@ -577,13 +577,16 @@ impl State {
     /// Gives entries not used since the start their saved last use and use count.
     ///
     /// Entries without a saved use get `unknown_ms` as their last use, and
-    /// stay on probation.
+    /// stay on probation. A last use after now, saved before the clock
+    /// stepped back, counts as now: every later use follows it.
     pub(crate) fn seed_uses(&mut self, saved: &HashMap<Hash, (u64, u8)>, unknown_ms: u64) {
+        let now = now_ms();
         for (hash, entry) in &mut self.entries {
             if entry.last_used_ms != 0 {
                 continue;
             }
             let (last_used_ms, uses) = saved.get(hash).copied().unwrap_or((unknown_ms, 1));
+            let last_used_ms = last_used_ms.min(now);
             entry.last_used_ms = last_used_ms;
             entry.uses = entry.uses.max(uses);
             // The use per group is not saved. The last use of all is the
@@ -813,6 +816,24 @@ mod tests {
         state.seed_uses(&HashMap::new(), 9);
         let entry = &state.entries[&hash(1)];
         assert_eq!((entry.last_used_ms, entry.uses), (9, 1));
+    }
+
+    #[test]
+    fn a_saved_use_after_now_counts_as_now() {
+        let mut state = State::default();
+        state.reconcile(Observed::from([
+            (hash(1), vec![None]),
+            (hash(2), vec![None]),
+        ]));
+        state.seed_uses(&HashMap::from([(hash(1), (u64::MAX, 2))]), u64::MAX);
+        let now = now_ms();
+        assert!(
+            state
+                .entries
+                .values()
+                .all(|entry| entry.last_used_ms <= now)
+        );
+        assert!(state.clock_ms <= now);
     }
 
     #[test]
