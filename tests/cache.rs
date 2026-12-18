@@ -332,6 +332,18 @@ async fn a_full_disk_lowers_the_limit_and_stops_admitting() {
 }
 
 #[tokio::test]
+async fn a_blob_above_an_eighth_of_the_limit_is_not_admitted() {
+    let cache = BlobCache::new(MemStore::new(), config(8 * MIB))
+        .await
+        .unwrap();
+    assert!(cache.admits(MIB));
+    assert!(!cache.admits(MIB + 1));
+    cache.set_max_bytes(16 * MIB);
+    assert!(cache.admits(2 * MIB));
+    close(&cache).await;
+}
+
+#[tokio::test]
 async fn a_configuration_that_cannot_work_is_rejected() {
     let broken: [fn(&mut CacheConfig); 7] = [
         |config| config.low_water = 2.0,
