@@ -577,10 +577,10 @@ async fn tags_set_while_the_cache_was_closed_become_entries() {
     close(&cache).await;
 }
 
-#[tokio::test]
-async fn partial_blobs_count_what_is_present() {
+/// Stores the first MiB of a distinct 4 MiB blob as a reader does, and records its use.
+async fn add_partial(cache: &BlobCache, seed: u32) -> Hash {
     let source = MemStore::new();
-    let data = data(1, 4 * MIB);
+    let data = data(seed, 4 * MIB);
     let hash = source.add_slice(&data).temp_tag().await.unwrap().hash();
     // The first MiB and the last chunk, which proves the size.
     let ranges = ChunkRanges::bytes(..MIB) | ChunkRanges::last_chunk();
@@ -589,19 +589,47 @@ async fn partial_blobs_count_what_is_present() {
         .bao_to_vec()
         .await
         .unwrap();
-
-    let store = MemStore::new();
-    let cache = BlobCache::new(store.clone(), config(FILL)).await.unwrap();
-    let temp_tag = hold(&cache, hash).await;
+    source.shutdown().await.unwrap();
+    let temp_tag = hold(cache, hash).await;
+    let store = cache.store();
     store.import_bao_bytes(hash, ranges, bao).await.unwrap();
     cache.touch(hash, None).await.unwrap();
     drop(temp_tag);
+    hash
+}
+
+#[tokio::test]
+async fn partial_blobs_count_what_is_present() {
+    let store = MemStore::new();
+    let cache = BlobCache::new(store.clone(), config(FILL)).await.unwrap();
+    add_partial(&cache, 1).await;
     let usage = cache.evict().await.unwrap();
     // The present bytes and the outboard of the whole blob, 16 KiB.
     let expected = MIB + 16 * 1024..MIB + 64 * 1024;
     assert!(expected.contains(&usage.cached), "{usage:?}");
     close(&cache).await;
-    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_blob_the_store_cannot_read_does_not_stop_eviction() {
+    let (dir, cache) = temp(config(FILL)).await;
+    let damaged = add_partial(&cache, 1).await;
+    for seed in 2..12 {
+        add(&cache, seed).await;
+    }
+    close(&cache).await;
+    drop(cache);
+    let data = dir
+        .path()
+        .join("data")
+        .join(format!("{}.data", damaged.to_hex()));
+    std::fs::remove_file(&data).unwrap();
+    std::fs::create_dir(&data).unwrap();
+
+    let cache = open(dir.path(), config(5 * MIB)).await;
+    let usage = cache.evict().await.unwrap();
+    assert!(usage.cached < 4 * MIB, "{usage:?}");
+    close(&cache).await;
 }
 
 #[tokio::test]

@@ -305,13 +305,6 @@ pub enum CacheError {
         /// The file system's error.
         source: AnyError,
     },
-    /// The store's files could not be measured on disk.
-    #[error("cannot measure the store on disk")]
-    Disk {
-        /// The underlying IO failure.
-        #[error(std_err)]
-        source: std::io::Error,
-    },
 }
 
 /// A size-bounded cache over an iroh-blobs [`Store`].
@@ -360,6 +353,8 @@ struct Inner {
     free_unknown: AtomicBool,
     /// Whether the last pass found less than half of the minimum free on disk.
     disk_low: AtomicBool,
+    /// Whether the last pass found blobs that the store cannot report.
+    measure_failing: AtomicBool,
     /// Whether evicted blobs stayed in the store for long at the last pass.
     reclaim_stalled: AtomicBool,
     shut_down: AtomicBool,
@@ -400,6 +395,7 @@ impl BlobCache {
             pass_ms: AtomicU64::new(0),
             free_unknown: AtomicBool::new(false),
             disk_low: AtomicBool::new(false),
+            measure_failing: AtomicBool::new(false),
             reclaim_stalled: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
         });
@@ -581,8 +577,9 @@ impl BlobCache {
     ///
     /// # Errors
     ///
-    /// Returns [`CacheError::Store`] if the store fails, and
-    /// [`CacheError::Disk`] if the store's files cannot be measured.
+    /// Returns [`CacheError::Store`] if the store cannot list its tags or
+    /// apply a tag change. A blob that the store cannot report keeps its last
+    /// measure.
     pub async fn evict(&self) -> Result<Usage, CacheError> {
         self.inner.pass().await
     }
@@ -638,15 +635,23 @@ impl Inner {
             let tagged = &self.lock().tagged;
             !tagged.measured || !tagged.complete || tagged.roots != roots
         };
-        if tags_due {
-            self.measure_tags(roots).await?;
+        let mut failed = if tags_due {
+            self.measure_tags(roots).await
+        } else {
+            0
+        };
+        failed += self.measure_entries().await;
+        failed += self.measure_reclaiming().await;
+        if failed == 0 {
+            self.measure_failing.store(false, Ordering::Relaxed);
+        } else if !self.measure_failing.swap(true, Ordering::Relaxed) {
+            warn!(
+                blobs = failed,
+                "the store cannot report some blobs; passes keep their last measure"
+            );
         }
-        self.measure_entries().await?;
-        self.measure_reclaiming().await?;
         let state_file = self.snapshot.as_ref().map(|snapshot| snapshot.path());
-        let disk = disk::measure(self.config.store_dir.clone(), state_file)
-            .await
-            .map_err(|source| e!(CacheError::Disk, source))?;
+        let disk = disk::measure(self.config.store_dir.clone(), state_file).await;
         let (usage, need) = self.account(&disk);
         let took = started.elapsed();
         let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
@@ -799,16 +804,23 @@ impl Inner {
     /// Measures what the tags keep, and counts what they no longer keep as reclaiming.
     ///
     /// Blobs that were complete at the last measure are not asked for again.
-    async fn measure_tags(&self, roots: HashSet<HashAndFormat>) -> Result<(), CacheError> {
+    /// Returns the number of blobs the store could not report, which count as
+    /// incomplete.
+    async fn measure_tags(&self, roots: HashSet<HashAndFormat>) -> usize {
         let (blobs, mut complete) = self.reach(&roots).await;
         let known: HashMap<Hash, (u64, bool)> = self.lock().tagged.hashes.clone();
         let mut hashes = HashMap::with_capacity(blobs.len());
+        let mut failed = 0;
         for hash in blobs {
             if let Some(&(bytes, true)) = known.get(&hash) {
                 hashes.insert(hash, (bytes, true));
                 continue;
             }
-            let measured = self.measure(hash).await?;
+            let measured = self.measure(hash).await.unwrap_or_else(|error| {
+                debug!(%hash, %error, "cannot measure a tagged blob");
+                failed += 1;
+                None
+            });
             let blob_complete = matches!(measured, Some((_, Some(_))));
             complete &= blob_complete;
             let bytes = measured.map_or(0, |(bytes, _)| bytes);
@@ -833,7 +845,7 @@ impl Inner {
                 state.reclaiming.insert(hash, Reclaim::new(bytes));
             }
         }
-        Ok(())
+        failed
     }
 
     /// Measures the entries that are not known to be complete.
@@ -842,8 +854,9 @@ impl Inner {
     /// a blob that two passes in a row find missing from the store, and that
     /// nothing else keeps, is removed. One pass is not enough: a reader
     /// touches a blob before its first fetch, and its temp tag can end
-    /// between the listing and the measure.
-    async fn measure_entries(&self) -> Result<(), CacheError> {
+    /// between the listing and the measure. Returns the number of blobs the
+    /// store could not report, whose entries keep their last measure.
+    async fn measure_entries(&self) -> usize {
         let unknown: Vec<Hash> = self
             .lock()
             .entries
@@ -851,8 +864,16 @@ impl Inner {
             .filter(|(_, entry)| entry.size.is_none())
             .map(|(hash, _)| *hash)
             .collect();
+        let mut failed = 0;
         for hash in unknown {
-            let measured = self.measure(hash).await?;
+            let measured = match self.measure(hash).await {
+                Ok(measured) => measured,
+                Err(error) => {
+                    debug!(%hash, %error, "cannot measure a cached blob");
+                    failed += 1;
+                    continue;
+                }
+            };
             let mut state = self.lock();
             let protected = state.is_protected(&hash);
             let Some(entry) = state.entries.get_mut(&hash) else {
@@ -871,24 +892,27 @@ impl Inner {
                 None => entry.missing = true,
             }
         }
-        Ok(())
+        failed
     }
 
     /// Stops counting blobs that garbage collection deleted.
     ///
     /// Warns once if evicted blobs stay in the store for long: the store's
-    /// collection loop stops for good at its first error.
-    async fn measure_reclaiming(&self) -> Result<(), CacheError> {
+    /// collection loop stops for good at its first error. Returns the number
+    /// of blobs the store could not report, which stay reclaiming.
+    async fn measure_reclaiming(&self) -> usize {
         let hashes: Vec<Hash> = self.lock().reclaiming.keys().copied().collect();
+        let mut failed = 0;
         for hash in hashes {
-            let status = self
-                .store
-                .blobs()
-                .status(hash)
-                .await
-                .map_err(store_failed)?;
-            if matches!(status, BlobStatus::NotFound) {
-                self.lock().reclaiming.remove(&hash);
+            match self.store.blobs().status(hash).await {
+                Ok(BlobStatus::NotFound) => {
+                    self.lock().reclaiming.remove(&hash);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    debug!(%hash, %error, "cannot read the status of an evicted blob");
+                    failed += 1;
+                }
             }
         }
         let stalled = self
@@ -902,7 +926,7 @@ impl Inner {
                 "evicted blobs are still in the store; is garbage collection on?"
             );
         }
-        Ok(())
+        failed
     }
 
     /// Returns the usage, with the limit, and the bytes to release to get to the low water mark.

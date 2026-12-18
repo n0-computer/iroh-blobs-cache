@@ -16,7 +16,7 @@ use std::{
 };
 
 use iroh_blobs::Hash;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::state::State;
 
@@ -45,25 +45,28 @@ pub(crate) struct Disk {
 }
 
 /// Measures the store's database and `state_file` on a blocking thread.
-pub(crate) async fn measure(
-    store_dir: Option<PathBuf>,
-    state_file: Option<PathBuf>,
-) -> io::Result<Disk> {
-    tokio::task::spawn_blocking(move || {
+///
+/// A file that cannot be measured counts as empty.
+pub(crate) async fn measure(store_dir: Option<PathBuf>, state_file: Option<PathBuf>) -> Disk {
+    let has_store_dir = store_dir.is_some();
+    let measured = tokio::task::spawn_blocking(move || {
         let mut overhead = 0;
         let store_db = store_dir.iter().map(|dir| dir.join(STORE_DB_FILE));
         for file in store_db.chain(state_file) {
-            match std::fs::metadata(file) {
+            match std::fs::metadata(&file) {
                 Ok(metadata) => overhead += allocated_size(&metadata),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                Err(error) => debug!(%error, file = %file.display(), "cannot measure a file"),
             }
         }
         let free = store_dir.map(fs4::available_space);
-        Ok(Disk { overhead, free })
+        Disk { overhead, free }
     })
-    .await
-    .map_err(io::Error::other)?
+    .await;
+    measured.unwrap_or_else(|error| Disk {
+        overhead: 0,
+        free: has_store_dir.then(|| Err(io::Error::other(error))),
+    })
 }
 
 /// Returns the bytes a blob of `size` takes with `present` bytes of data, and its outboard.
