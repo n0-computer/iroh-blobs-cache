@@ -664,9 +664,14 @@ impl State {
         self.ops.front().cloned()
     }
 
-    /// Removes the oldest queued tag change, after the store applied it.
-    pub(crate) fn finish_op(&mut self) {
+    /// Removes `op` from the front of the queue, after the store applied it.
+    pub(crate) fn finish_op(&mut self, op: &TagOp) {
         self.applied_ops += 1;
+        // A change queued in front of `op` while the store applied it must not
+        // count as applied. Applying `op` again does no harm.
+        if self.ops.front() != Some(op) {
+            return;
+        }
         let Some(TagOp::Set(name, hash)) = self.ops.pop_front() else {
             return;
         };
@@ -710,14 +715,16 @@ mod tests {
         Prefix::default().tag_name(group, hash)
     }
 
+    /// Returns the oldest queued tag change, and applies it.
+    fn apply_next(state: &mut State) -> Option<TagOp> {
+        let op = state.next_op()?;
+        state.finish_op(&op);
+        Some(op)
+    }
+
     /// Returns the queued tag changes, and applies them.
     fn drain_ops(state: &mut State) -> Vec<TagOp> {
-        std::iter::from_fn(|| {
-            let op = state.next_op()?;
-            state.finish_op();
-            Some(op)
-        })
-        .collect()
+        std::iter::from_fn(|| apply_next(state)).collect()
     }
 
     #[test]
@@ -804,7 +811,7 @@ mod tests {
         state.remove(hash(1));
         state.remove(hash(2));
         state.touch(hash(1), Some("a"));
-        state.finish_op();
+        apply_next(&mut state);
         assert!(!state.is_pending(hash(1), Some("a")));
         assert_eq!(
             drain_ops(&mut state),
@@ -818,10 +825,26 @@ mod tests {
         state.touch(hash(1), Some("a"));
         state.forget("a");
         state.touch(hash(1), Some("a"));
-        state.finish_op();
+        apply_next(&mut state);
         assert!(state.is_pending(hash(1), Some("a")));
         assert_eq!(drain_ops(&mut state).len(), 2);
         assert!(!state.is_pending(hash(1), Some("a")));
+    }
+
+    #[test]
+    fn a_tag_queued_in_front_of_a_running_change_stays_pending() {
+        let mut state = State::default();
+        state.touch(hash(1), None);
+        drain_ops(&mut state);
+        state.remove(hash(1));
+        let running = state.next_op().unwrap();
+        state.touch(hash(2), None);
+        state.finish_op(&running);
+        assert!(state.is_pending(hash(2), None));
+        assert_eq!(
+            drain_ops(&mut state),
+            vec![TagOp::Set(tag_name(None, hash(2)), hash(2)), running]
+        );
     }
 
     #[test]

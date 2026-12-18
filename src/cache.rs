@@ -414,13 +414,13 @@ impl Inner {
             return Ok(false);
         };
         let tags = self.store.tags();
-        match op {
-            TagOp::Set(name, hash) => tags.set(name, HashAndFormat::raw(hash)).await,
+        match &op {
+            TagOp::Set(name, hash) => tags.set(name, HashAndFormat::raw(*hash)).await,
             TagOp::Delete(name) => tags.delete(name).await.map(drop),
             TagOp::DeletePrefix(prefix) => tags.delete_prefix(prefix).await.map(drop),
         }
         .map_err(CacheError::store)?;
-        self.lock().finish_op();
+        self.lock().finish_op(&op);
         Ok(true)
     }
 
