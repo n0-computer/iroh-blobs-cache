@@ -26,6 +26,16 @@ pub(crate) enum TagOp {
     DeletePrefix(Vec<u8>),
 }
 
+impl TagOp {
+    /// Returns whether applying it changes the tag `name`.
+    fn affects(&self, name: &Tag) -> bool {
+        match self {
+            Self::Set(tag, _) | Self::Delete(tag) => tag == name,
+            Self::DeletePrefix(prefix) => name.0.starts_with(prefix),
+        }
+    }
+}
+
 /// The prefix of every membership tag of a cache, such as `cache/`.
 ///
 /// It is one name segment and a `/`, so the prefixes of two caches are never
@@ -110,6 +120,8 @@ pub(crate) struct Membership {
     pub(crate) group: Option<String>,
     /// Last use in this group, in milliseconds since the Unix epoch.
     pub(crate) last_used_ms: u64,
+    /// Whether its tag is in the store, and no queued change waits for it.
+    pub(crate) has_tag: bool,
 }
 
 /// A blob in the cache.
@@ -132,7 +144,11 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    fn new(last_used_ms: u64, groups: impl IntoIterator<Item = Option<String>>) -> Self {
+    fn new(
+        last_used_ms: u64,
+        groups: impl IntoIterator<Item = Option<String>>,
+        has_tag: bool,
+    ) -> Self {
         Self {
             last_used_ms,
             uses: 1,
@@ -143,6 +159,7 @@ impl Entry {
                 .map(|group| Membership {
                     group,
                     last_used_ms,
+                    has_tag,
                 })
                 .collect(),
             missing: false,
@@ -155,6 +172,17 @@ impl Entry {
 
     fn has(&self, group: Option<&str>) -> bool {
         self.groups.iter().any(|m| m.group.as_deref() == group)
+    }
+
+    /// Returns whether a tag in the store keeps the entry for a use in `group`.
+    ///
+    /// A use without a group adds no membership, so any tag keeps it.
+    fn is_tagged(&self, group: Option<&str>) -> bool {
+        let mut tags = self.groups.iter().filter(|m| m.has_tag);
+        match group {
+            None => tags.next().is_some(),
+            Some(_) => tags.any(|m| m.group.as_deref() == group),
+        }
     }
 }
 
@@ -293,17 +321,21 @@ impl State {
         }
     }
 
-    /// Records a use of `hash` if that needs no new membership tag, and returns whether it did.
+    /// Records a use of `hash` if a tag in the store keeps it for `group`, and returns whether it did.
     ///
-    /// Returns `false` while tag changes are queued, since the entry's tag
-    /// may be one of them: a touch returns only once its tag is in the store.
+    /// A touch returns only once its tag is in the store, so an entry whose
+    /// tag is still queued takes the slow path.
     pub(crate) fn touch_existing(&mut self, hash: Hash, group: Option<&str>) -> bool {
-        let known = self.ops.is_empty()
-            && (self.entries.get(&hash)).is_some_and(|entry| group.is_none() || entry.has(group));
+        let known = (self.entries.get(&hash)).is_some_and(|entry| entry.is_tagged(group));
         if known {
             self.touch(hash, group);
         }
         known
+    }
+
+    /// Returns whether the entry of `hash` waits for a queued tag to keep it for `group`.
+    pub(crate) fn is_pending(&self, hash: Hash, group: Option<&str>) -> bool {
+        (self.entries.get(&hash)).is_some_and(|entry| !entry.is_tagged(group))
     }
 
     /// Records a use of `hash` in `group`, adding an entry or a membership.
@@ -335,10 +367,11 @@ impl State {
                 entry.groups.push(Membership {
                     group,
                     last_used_ms,
+                    has_tag: false,
                 });
             }
             hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(Entry::new(now, [group.map(str::to_owned)]));
+                vacant.insert(Entry::new(now, [group.map(str::to_owned)], false));
                 self.usage.entries += 1;
                 if self.evicted.take(&hash) {
                     self.stats.refetched += 1;
@@ -513,6 +546,7 @@ impl State {
                     entry.groups.push(Membership {
                         group,
                         last_used_ms,
+                        has_tag: true,
                     });
                 }
             }
@@ -526,7 +560,7 @@ impl State {
         }
         let added = tagged.len();
         for (hash, groups) in tagged {
-            self.entries.insert(hash, Entry::new(0, groups));
+            self.entries.insert(hash, Entry::new(0, groups, true));
             self.usage.entries += 1;
         }
         (added, removed)
@@ -567,7 +601,22 @@ impl State {
 
     /// Removes the oldest queued tag change, once it is applied.
     pub(crate) fn op_done(&mut self) {
-        self.ops.pop_front();
+        let Some(TagOp::Set(name, hash)) = self.ops.pop_front() else {
+            return;
+        };
+        // A later change to the tag, such as the removal of an evicted
+        // entry, decides whether it stays.
+        if self.ops.iter().any(|op| op.affects(&name)) {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&hash) else {
+            return;
+        };
+        for membership in &mut entry.groups {
+            if self.prefix.tag_name(membership.group.as_deref(), hash) == name {
+                membership.has_tag = true;
+            }
+        }
     }
 }
 
@@ -597,7 +646,12 @@ mod tests {
 
     /// Returns the queued tag changes, and applies them.
     fn drain_ops(state: &mut State) -> Vec<TagOp> {
-        std::iter::from_fn(|| state.ops.pop_front()).collect()
+        std::iter::from_fn(|| {
+            let op = state.next_op()?;
+            state.op_done();
+            Some(op)
+        })
+        .collect()
     }
 
     #[test]
@@ -638,6 +692,32 @@ mod tests {
         state.touch(hash(1), None);
         assert_eq!(state.entries[&hash(1)].groups.len(), 2);
         assert_eq!(drain_ops(&mut state), []);
+    }
+
+    #[test]
+    fn a_tagged_entry_is_used_while_other_tag_changes_wait() {
+        let mut state = State::default();
+        state.touch(hash(1), Some("a"));
+        state.touch(hash(2), None);
+        drain_ops(&mut state);
+        state.remove(hash(2));
+        state.touch(hash(3), None);
+        assert!(state.touch_existing(hash(1), Some("a")));
+        assert!(state.touch_existing(hash(1), None));
+        assert!(!state.touch_existing(hash(3), None));
+        assert!(state.is_pending(hash(3), None));
+    }
+
+    #[test]
+    fn a_tag_removed_and_set_again_waits_for_the_last_change() {
+        let mut state = State::default();
+        state.touch(hash(1), Some("a"));
+        state.forget("a");
+        state.touch(hash(1), Some("a"));
+        state.op_done();
+        assert!(state.is_pending(hash(1), Some("a")));
+        assert_eq!(drain_ops(&mut state).len(), 2);
+        assert!(!state.is_pending(hash(1), Some("a")));
     }
 
     #[test]
