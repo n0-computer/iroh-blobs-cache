@@ -42,29 +42,31 @@ pub(crate) struct Disk {
     pub(crate) free: Option<io::Result<u64>>,
 }
 
-/// Measures the store's database and `state_file` on a blocking thread.
-///
-/// An unreadable file counts as empty.
-pub(crate) async fn measure(store_dir: Option<PathBuf>, state_file: Option<PathBuf>) -> Disk {
-    let has_store_dir = store_dir.is_some();
-    let measured = tokio::task::spawn_blocking(move || {
-        let mut overhead = 0;
-        let store_db = store_dir.iter().map(|dir| dir.join(STORE_DB_FILE));
-        for file in store_db.chain(state_file) {
-            match std::fs::metadata(&file) {
-                Ok(metadata) => overhead += allocated_size(&metadata),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => debug!(%error, file = %file.display(), "cannot measure a file"),
+impl Disk {
+    /// Measures the store's database and `state_file` on a blocking thread.
+    ///
+    /// An unreadable file counts as empty.
+    pub(crate) async fn measure(store_dir: Option<PathBuf>, state_file: Option<PathBuf>) -> Self {
+        let has_store_dir = store_dir.is_some();
+        let measured = tokio::task::spawn_blocking(move || {
+            let mut overhead = 0;
+            let store_db = store_dir.iter().map(|dir| dir.join(STORE_DB_FILE));
+            for file in store_db.chain(state_file) {
+                match std::fs::metadata(&file) {
+                    Ok(metadata) => overhead += allocated_size(&metadata),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => debug!(%error, file = %file.display(), "cannot measure a file"),
+                }
             }
-        }
-        let free = store_dir.map(fs4::available_space);
-        Disk { overhead, free }
-    })
-    .await;
-    measured.unwrap_or_else(|error| Disk {
-        overhead: 0,
-        free: has_store_dir.then(|| Err(io::Error::other(error))),
-    })
+            let free = store_dir.map(fs4::available_space);
+            Self { overhead, free }
+        })
+        .await;
+        measured.unwrap_or_else(|error| Self {
+            overhead: 0,
+            free: has_store_dir.then(|| Err(io::Error::other(error))),
+        })
+    }
 }
 
 /// Returns the bytes a blob of `size` takes with `present` bytes of data, and its outboard.
@@ -133,14 +135,7 @@ impl Snapshot {
         let _save = self.saves.lock().expect("poisoned");
         // Taken under the save lock, so that saves happen in order.
         let uses = state.lock().expect("poisoned").uses();
-        let entries: Vec<([u8; 32], u64, u8)> = uses
-            .into_iter()
-            .map(|(hash, used, count)| (*hash.as_bytes(), used, count))
-            .collect();
-        let mut bytes = Vec::with_capacity(5 + entries.len() * 42);
-        bytes.extend_from_slice(MAGIC);
-        bytes.push(VERSION);
-        let bytes = postcard::to_extend(&entries, bytes).map_err(io::Error::other)?;
+        let bytes = encode(uses).map_err(io::Error::other)?;
         std::fs::create_dir_all(&self.dir)?;
         let temp = self.dir.join(format!("{}.tmp", self.file));
         let mut file = std::fs::File::create(&temp)?;
@@ -151,6 +146,18 @@ impl Snapshot {
         sync_dir(&self.dir);
         Ok(())
     }
+}
+
+/// Returns the contents of a state file with `uses`.
+fn encode(uses: impl IntoIterator<Item = (Hash, u64, u8)>) -> postcard::Result<Vec<u8>> {
+    let entries: Vec<([u8; 32], u64, u8)> = uses
+        .into_iter()
+        .map(|(hash, used, count)| (*hash.as_bytes(), used, count))
+        .collect();
+    let mut bytes = Vec::with_capacity(5 + entries.len() * 42);
+    bytes.extend_from_slice(MAGIC);
+    bytes.push(VERSION);
+    postcard::to_extend(&entries, bytes)
 }
 
 /// Returns the uses in a state file, or `None` if it is not one.

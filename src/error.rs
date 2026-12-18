@@ -1,6 +1,6 @@
 //! The error of the cache's operations.
 
-use n0_error::{AnyError, stack_error};
+use n0_error::{AnyError, e, stack_error};
 
 #[cfg(doc)]
 use crate::BlobCache;
@@ -27,4 +27,18 @@ pub enum CacheError {
         /// The file system's error.
         source: AnyError,
     },
+}
+
+impl CacheError {
+    /// Returns a [`CacheError::Store`] for an error of the store.
+    #[track_caller]
+    pub(crate) fn store(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        e!(Self::Store, AnyError::from_std(source))
+    }
+
+    /// Returns a [`CacheError::State`] for an error of the state file.
+    #[track_caller]
+    pub(crate) fn state(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        e!(Self::State, AnyError::from_std(source))
+    }
 }

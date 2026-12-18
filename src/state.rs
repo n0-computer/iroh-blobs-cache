@@ -100,15 +100,15 @@ impl Prefix {
     }
 }
 
-/// A tag under a cache's prefix that the cache did not set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ForeignTag;
-
 impl Default for Prefix {
     fn default() -> Self {
         Self(crate::config::DEFAULT_TAG_PREFIX.to_owned())
     }
 }
+
+/// A tag under a cache's prefix that the cache did not set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForeignTag;
 
 fn escape(group: &str) -> String {
     group.replace('%', "%25").replace('/', "%2F")
@@ -403,9 +403,7 @@ impl State {
                 if self.evicted.take(&hash) {
                     self.stats.refetched += 1;
                 }
-                if let Some(reclaim) = self.reclaiming.remove(&hash) {
-                    self.usage.reclaiming = self.usage.reclaiming.saturating_sub(reclaim.bytes);
-                }
+                self.cancel_reclaim(&hash);
             }
         }
         let name = self.prefix.tag_name(group, hash);
@@ -461,11 +459,9 @@ impl State {
         Some(entry.bytes)
     }
 
-    /// Removes the entry of a blob that is not in the store, with its tags.
-    pub(crate) fn remove_missing(&mut self, hash: Hash) {
-        if self.remove(hash).is_some()
-            && let Some(reclaim) = self.reclaiming.remove(&hash)
-        {
+    /// Stops counting `hash` as reclaiming.
+    pub(crate) fn cancel_reclaim(&mut self, hash: &Hash) {
+        if let Some(reclaim) = self.reclaiming.remove(hash) {
             self.usage.reclaiming = self.usage.reclaiming.saturating_sub(reclaim.bytes);
         }
     }

@@ -15,7 +15,6 @@ use iroh_blobs::{
     api::{Store, Tag, proto::BlobStatus, tags::ListOptions},
     hashseq::HashSeq,
 };
-use n0_error::{AnyError, e};
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
@@ -375,7 +374,7 @@ impl Inner {
             );
         }
         let state_file = self.snapshot.as_ref().map(|snapshot| snapshot.path());
-        let disk = disk::measure(self.config.store_dir.clone(), state_file).await;
+        let disk = Disk::measure(self.config.store_dir.clone(), state_file).await;
         let (usage, need) = self.account(&disk);
         let took = started.elapsed();
         let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
@@ -419,7 +418,7 @@ impl Inner {
             TagOp::Delete(name) => tags.delete(name).await.map(drop),
             TagOp::DeletePrefix(prefix) => tags.delete_prefix(prefix).await.map(drop),
         }
-        .map_err(store_failed)?;
+        .map_err(CacheError::store)?;
         self.lock().op_done();
         Ok(true)
     }
@@ -431,11 +430,11 @@ impl Inner {
         let applied = self.lock().applied;
         let tags = self.store.tags();
         let prefix = self.prefix.as_str();
-        let mut list = tags.list_prefix(prefix).await.map_err(store_failed)?;
+        let mut list = tags.list_prefix(prefix).await.map_err(CacheError::store)?;
         let mut observed = Observed::new();
         let mut foreign = Vec::new();
         while let Some(tag) = list.next().await {
-            let tag = tag.map_err(store_failed)?;
+            let tag = tag.map_err(CacheError::store)?;
             match self.prefix.group_of(&tag.name) {
                 Ok(group) => observed.entry(tag.hash).or_default().push(group),
                 Err(ForeignTag) => foreign.push(tag.name),
@@ -447,7 +446,7 @@ impl Inner {
                 ?name,
                 prefix, "deleting a tag under the cache's prefix that the cache did not set"
             );
-            tags.delete(name).await.map_err(store_failed)?;
+            tags.delete(name).await.map_err(CacheError::store)?;
         }
         let _writes = self.tag_writes.lock().await;
         self.flush_locked().await?;
@@ -463,7 +462,7 @@ impl Inner {
         };
         for (hash, group) in differences {
             let name = self.prefix.tag_name(group.as_deref(), hash);
-            let is_set = tags.get(name).await.map_err(store_failed)?.is_some();
+            let is_set = tags.get(name).await.map_err(CacheError::store)?.is_some();
             let groups = observed.entry(hash).or_default();
             groups.retain(|listed| *listed != group);
             if is_set {
@@ -487,10 +486,14 @@ impl Inner {
             ListOptions::range(..self.prefix.as_str()),
             ListOptions::range(self.prefix.end()..),
         ] {
-            let mut range = tags.list_with_opts(range).await.map_err(store_failed)?;
+            let mut range = tags
+                .list_with_opts(range)
+                .await
+                .map_err(CacheError::store)?;
             while let Some(tag) = range.next().await {
-                let tag = tag.map_err(store_failed)?;
-                list.push((tag.name.clone(), tag.hash_and_format()));
+                let tag = tag.map_err(CacheError::store)?;
+                let content = tag.hash_and_format();
+                list.push((tag.name, content));
             }
         }
         Ok(list)
@@ -505,12 +508,12 @@ impl Inner {
             .blobs()
             .status(hash)
             .await
-            .map_err(store_failed)?;
+            .map_err(CacheError::store)?;
         Ok(match status {
             BlobStatus::NotFound => None,
             BlobStatus::Complete { size } => Some((disk::blob_bytes(size, size), Some(size))),
             BlobStatus::Partial { .. } => {
-                let bitfield = self.store.observe(hash).await.map_err(store_failed)?;
+                let bitfield = self.store.observe(hash).await.map_err(CacheError::store)?;
                 let bytes = disk::blob_bytes(bitfield.total_bytes(), bitfield.size());
                 Some((bytes, None))
             }
@@ -539,10 +542,10 @@ impl Inner {
     /// Returns the blobs that the store's temp tags keep, of every scope.
     async fn temp_tagged(&self) -> Result<HashSet<Hash>, CacheError> {
         let tags = self.store.tags();
-        let mut list = tags.list_temp_tags().await.map_err(store_failed)?;
+        let mut list = tags.list_temp_tags().await.map_err(CacheError::store)?;
         let mut roots = HashSet::new();
         while let Some(root) = list.next().await {
-            roots.insert(root.map_err(store_failed)?);
+            roots.insert(root.map_err(CacheError::store)?);
         }
         Ok(self.reach(&roots).await.0)
     }
@@ -632,7 +635,8 @@ impl Inner {
                 }
                 None if protected => {}
                 None if entry.missing => {
-                    state.remove_missing(hash);
+                    state.remove(hash);
+                    state.cancel_reclaim(&hash);
                     debug!(%hash, "dropped the entry of a blob not in the store");
                 }
                 None => entry.missing = true,
@@ -805,8 +809,8 @@ impl Inner {
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || snapshot.save(&state))
             .await
-            .map_err(state_failed)?
-            .map_err(state_failed)
+            .map_err(CacheError::state)?
+            .map_err(CacheError::state)
     }
 
     /// Returns the pause after a pass, so that passes take a tenth of the time.
@@ -878,16 +882,6 @@ async fn run(inner: Arc<Inner>) {
 )]
 fn share(bytes: u64, share: f64) -> u64 {
     (bytes as f64 * share) as u64
-}
-
-#[track_caller]
-fn store_failed(error: impl std::error::Error + Send + Sync + 'static) -> CacheError {
-    e!(CacheError::Store, AnyError::from_std(error))
-}
-
-#[track_caller]
-fn state_failed(error: impl std::error::Error + Send + Sync + 'static) -> CacheError {
-    e!(CacheError::State, AnyError::from_std(error))
 }
 
 #[cfg(test)]
