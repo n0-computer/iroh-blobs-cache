@@ -38,8 +38,9 @@
 //! let store = FsStore::load_with_opts(dir.join("blobs.db"), options).await?;
 //!
 //! // The cache keeps at most 512 MiB of content. With the store's directory,
-//! // it also counts the store's database, and keeps 1 GiB of the disk free.
-//! // With a state directory, the order of use survives a restart.
+//! // it keeps 1 GiB of the disk free, and reports the size of the store's
+//! // database as overhead. With a state directory, the order of use survives
+//! // a restart.
 //! let config = CacheConfig::new(512 * 1024 * 1024)
 //!     .with_store_dir(dir)
 //!     .with_state_dir(dir);
@@ -47,8 +48,9 @@
 //!
 //! // A reader holds a temp tag of a blob while it fetches and serves the blob.
 //! // The temp tag keeps the blob from garbage collection and from eviction.
-//! // Here the blob comes from memory. A real reader takes the temp tag first,
-//! // and then fetches the blob, for example with `store.remote().fetch(..)`.
+//! // Here the example adds the data itself. A real reader takes the temp tag
+//! // with `store.tags().temp_tag(..)` first, then fetches the blob with
+//! // `store.remote().fetch(..)`.
 //! let data = b"the content of a web page";
 //! let temp_tag = store.add_slice(data).temp_tag().await?;
 //! let hash = temp_tag.hash();
