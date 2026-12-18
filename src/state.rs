@@ -399,14 +399,17 @@ impl State {
             }
         }
         let name = self.prefix.tag_name(group, hash);
-        // A new tag goes before the queued changes to other tags, so that a
-        // touch does not wait for the removals of an eviction.
-        let is_first = !self.ops.iter().any(|op| op.affects(&name));
-        let op = TagOp::Set(name, hash);
-        if is_first {
-            self.ops.push_front(op);
+        // A touch applies the queue up to its tag, so a new tag goes first and
+        // replaces the queued changes to it. A removal by prefix stays ahead.
+        let has_queued_prefix_deletion = self
+            .ops
+            .iter()
+            .any(|op| matches!(op, TagOp::DeletePrefix(_)) && op.affects(&name));
+        if has_queued_prefix_deletion {
+            self.ops.push_back(TagOp::Set(name, hash));
         } else {
-            self.ops.push_back(op);
+            self.ops.retain(|op| !op.affects(&name));
+            self.ops.push_front(TagOp::Set(name, hash));
         }
     }
 
@@ -774,14 +777,29 @@ mod tests {
         drain_ops(&mut state);
         state.remove(hash(1));
         state.touch(hash(2), None);
-        state.touch(hash(1), None);
         assert_eq!(
             drain_ops(&mut state),
             vec![
                 TagOp::Set(tag_name(None, hash(2)), hash(2)),
                 TagOp::Delete(tag_name(None, hash(1))),
-                TagOp::Set(tag_name(None, hash(1)), hash(1)),
             ]
+        );
+    }
+
+    #[test]
+    fn a_tag_set_again_replaces_its_queued_removal() {
+        let mut state = State::default();
+        state.touch(hash(1), Some("a"));
+        state.touch(hash(2), Some("a"));
+        drain_ops(&mut state);
+        state.remove(hash(1));
+        state.remove(hash(2));
+        state.touch(hash(1), Some("a"));
+        state.finish_op();
+        assert!(!state.is_pending(hash(1), Some("a")));
+        assert_eq!(
+            drain_ops(&mut state),
+            vec![TagOp::Delete(tag_name(Some("a"), hash(2)))]
         );
     }
 
