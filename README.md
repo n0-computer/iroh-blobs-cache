@@ -54,8 +54,10 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   and a `/`, so no prefix is the start of another. The cache owns every tag
   under its prefix, and deletes the ones it did not set.
 - Tag changes are queued with the change to the entries, under one lock and
-  without an await, and applied in order. A dropped future leaves them
-  queued for the next pass.
+  without an await. Each is applied after the older changes to its tag, and
+  a new tag goes before the rest, so that a read does not wait for the
+  removals of an eviction. A dropped future leaves them queued for the next
+  pass.
 - Above 95% of the limit, entries go until the cached bytes are at 85%.
   Entries used once go first while they take more than 10% of the limit
   (`probation_share`), as in SLRU and S3-FIFO. Then the least recently used

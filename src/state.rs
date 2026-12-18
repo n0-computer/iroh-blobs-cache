@@ -2,7 +2,7 @@
 //!
 //! Every change happens under one lock and without an await, so a dropped
 //! future cannot leave the state half changed. Tag changes are queued in the
-//! same step, and applied in order afterwards.
+//! same step, and applied afterwards, each after the older changes to its tag.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map},
@@ -382,7 +382,15 @@ impl State {
             }
         }
         let name = self.prefix.tag_name(group, hash);
-        self.ops.push_back(TagOp::Set(name, hash));
+        // A new tag goes before the queued changes to other tags, so that a
+        // touch does not wait for the removals of an eviction.
+        let is_first = !self.ops.iter().any(|op| op.affects(&name));
+        let op = TagOp::Set(name, hash);
+        if is_first {
+            self.ops.push_front(op);
+        } else {
+            self.ops.push_back(op);
+        }
     }
 
     /// Returns whether something else keeps `hash`: another named tag or a temp tag.
@@ -706,6 +714,24 @@ mod tests {
         assert!(state.touch_existing(hash(1), None));
         assert!(!state.touch_existing(hash(3), None));
         assert!(state.is_pending(hash(3), None));
+    }
+
+    #[test]
+    fn a_new_tag_goes_before_changes_to_other_tags() {
+        let mut state = State::default();
+        state.touch(hash(1), None);
+        drain_ops(&mut state);
+        state.remove(hash(1));
+        state.touch(hash(2), None);
+        state.touch(hash(1), None);
+        assert_eq!(
+            drain_ops(&mut state),
+            vec![
+                TagOp::Set(tag_name(None, hash(2)), hash(2)),
+                TagOp::Delete(tag_name(None, hash(1))),
+                TagOp::Set(tag_name(None, hash(1)), hash(1)),
+            ]
+        );
     }
 
     #[test]

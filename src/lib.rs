@@ -347,7 +347,7 @@ struct Inner {
     wake: Notify,
     /// Lets one eviction pass run at a time, so that two do not release the same excess.
     passes: tokio::sync::Mutex<()>,
-    /// Lets one task change the membership tags at a time, in queue order.
+    /// Lets one task change the membership tags at a time.
     ///
     /// New memberships are added to the state only while it is held, so that
     /// a tag and its membership change together.
@@ -444,7 +444,8 @@ impl BlobCache {
         }
         let _writes = self.inner.tag_writes.lock().await;
         self.inner.lock().touch(hash, group);
-        self.inner.flush_locked().await
+        while self.inner.lock().is_pending(hash, group) && self.inner.apply_next().await? {}
+        Ok(())
     }
 
     /// Returns every named tag but the cache's own, with how much of its content is in the store.
@@ -659,29 +660,39 @@ impl Inner {
         Ok(usage)
     }
 
-    /// Applies the queued tag changes.
+    /// Applies the queued tag changes, and lets a touch in between two of them.
     async fn flush(&self) -> Result<(), CacheError> {
-        let _writes = self.tag_writes.lock().await;
-        self.flush_locked().await
+        loop {
+            let _writes = self.tag_writes.lock().await;
+            if !self.apply_next().await? {
+                return Ok(());
+            }
+        }
     }
 
-    /// Applies the queued tag changes in order, each one idempotent. Hold `tag_writes` to call it.
-    ///
-    /// A change leaves the queue only once the store applied it.
+    /// Applies the queued tag changes. Hold `tag_writes` to call it.
     async fn flush_locked(&self) -> Result<(), CacheError> {
-        loop {
-            let Some(op) = self.lock().next_op() else {
-                return Ok(());
-            };
-            let tags = self.store.tags();
-            match op {
-                TagOp::Set(name, hash) => tags.set(name, HashAndFormat::raw(hash)).await,
-                TagOp::Delete(name) => tags.delete(name).await.map(drop),
-                TagOp::DeletePrefix(prefix) => tags.delete_prefix(prefix).await.map(drop),
-            }
-            .map_err(store_failed)?;
-            self.lock().op_done();
+        while self.apply_next().await? {}
+        Ok(())
+    }
+
+    /// Applies the oldest queued tag change, each one idempotent, and returns whether there was one.
+    ///
+    /// Hold `tag_writes` to call it. A change leaves the queue only once the
+    /// store applied it.
+    async fn apply_next(&self) -> Result<bool, CacheError> {
+        let Some(op) = self.lock().next_op() else {
+            return Ok(false);
+        };
+        let tags = self.store.tags();
+        match op {
+            TagOp::Set(name, hash) => tags.set(name, HashAndFormat::raw(hash)).await,
+            TagOp::Delete(name) => tags.delete(name).await.map(drop),
+            TagOp::DeletePrefix(prefix) => tags.delete_prefix(prefix).await.map(drop),
         }
+        .map_err(store_failed)?;
+        self.lock().op_done();
+        Ok(true)
     }
 
     /// Makes the entries match the membership tags, and returns the entries added and removed.
