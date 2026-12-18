@@ -114,12 +114,12 @@ fn unescape(group: &str) -> Option<String> {
     let mut out = String::with_capacity(group.len());
     out.push_str(parts.next()?);
     for part in parts {
-        let (byte, rest) = match (part.strip_prefix("25"), part.strip_prefix("2F")) {
+        let (character, rest) = match (part.strip_prefix("25"), part.strip_prefix("2F")) {
             (Some(rest), _) => ('%', rest),
             (_, Some(rest)) => ('/', rest),
             (None, None) => return None,
         };
-        out.push(byte);
+        out.push(character);
         out.push_str(rest);
     }
     Some(out)
@@ -341,14 +341,14 @@ impl State {
 
     /// Records a use if a tag in the store keeps `hash` for `group`, and returns whether it did.
     pub(crate) fn try_touch(&mut self, hash: Hash, group: Option<&str>) -> bool {
-        let is_known = self
+        let is_tagged = self
             .entries
             .get(&hash)
             .is_some_and(|entry| entry.is_tagged(group));
-        if is_known {
+        if is_tagged {
             self.touch(hash, group);
         }
-        is_known
+        is_tagged
     }
 
     /// Returns whether the entry of `hash` waits for a queued tag to keep it for `group`.
