@@ -1,5 +1,13 @@
 # iroh-blobs-cache
 
+[![Documentation](https://img.shields.io/badge/docs-latest-blue.svg?style=flat-square)](https://docs.rs/iroh-blobs-cache/)
+[![Crates.io](https://img.shields.io/crates/v/iroh-blobs-cache.svg?style=flat-square)](https://crates.io/crates/iroh-blobs-cache)
+[![downloads](https://img.shields.io/crates/d/iroh-blobs-cache.svg?style=flat-square)](https://crates.io/crates/iroh-blobs-cache)
+[![Chat](https://img.shields.io/discord/1161119546170687619?logo=discord&style=flat-square)](https://discord.com/invite/DpmJgtU7cW)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE-MIT)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square)](LICENSE-APACHE)
+[![CI](https://img.shields.io/github/actions/workflow/status/n0-computer/iroh-blobs-cache/ci.yaml?branch=main&style=flat-square&label=CI)](https://github.com/n0-computer/iroh-blobs-cache/actions/workflows/ci.yaml)
+
 A size-bounded, least-recently-used cache over an
 [iroh-blobs](https://github.com/n0-computer/iroh-blobs) store.
 
@@ -86,14 +94,16 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
 
 This project is licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](../LICENSE-APACHE) or
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
   https://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](../LICENSE-MIT) or
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or
   https://opensource.org/licenses/MIT)
 
 at your option.
 
 ## Contribution
+
+This project follows the [iroh contributing guidelines](https://github.com/n0-computer/iroh/blob/main/CONTRIBUTING.md). Please read them, along with our [AI Policy](https://github.com/n0-computer/iroh-blobs-cache/blob/main/AI_POLICY.md), before opening an issue or pull request.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in this project by you, as defined in the Apache-2.0 license, shall
